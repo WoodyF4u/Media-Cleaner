@@ -90,6 +90,13 @@ $pageUrl = function ($start) use ($h) {
 
     <h2 class="mc-page-title">Compact Media Cleaner</h2>
 
+    <?php // v2.9.5: target of the toolbar's "Scan opnieuw uitvoeren" button when script is unavailable. ?>
+    <form action="<?php echo $h(Route::_('index.php?option=com_mediacleaner', false)); ?>" method="post" name="adminForm" id="adminForm" hidden>
+        <input type="hidden" name="task" value="">
+        <input type="hidden" name="return_view" value="compress">
+        <?php echo HTMLHelper::_('form.token'); ?>
+    </form>
+
     <?php echo TabsHelper::render('compress'); ?>
 
     <div class="mc-summary-row">
@@ -668,5 +675,256 @@ $pageUrl = function ($start) use ($h) {
             showOverlay();
             step();
         });
+    })();
+</script>
+
+<script>
+    (function () {
+        // v2.9.5: "Scan opnieuw uitvoeren" on the Verkleinen tab. Same
+        // stepped scan as on the Opruimen tab (FilesController::scanStep(),
+        // see tmpl/files/default.php); when it is done this tab reloads
+        // with the fresh results.
+        var slot = document.getElementById('mc-rescan-overlay-slot');
+
+        if (!slot) {
+            return;
+        }
+
+        var endpoint  = <?php echo json_encode(Route::_('index.php?option=com_mediacleaner', false)); ?>;
+        var tokenName = <?php echo json_encode(Session::getFormToken()); ?>;
+        var doneUrl   = <?php echo json_encode(Route::_('index.php?option=com_mediacleaner&view=compress', false)); ?>;
+        var text      = <?php echo json_encode([
+            'starting' => Text::_('COM_MEDIACLEANER_RESCAN_IN_PROGRESS'),
+            'retrying' => Text::_('COM_MEDIACLEANER_SCAN_RETRYING'),
+            'failed'   => Text::_('COM_MEDIACLEANER_SCAN_FAILED'),
+            'resume'   => Text::_('COM_MEDIACLEANER_SCAN_RESUME'),
+            'network'  => Text::_('COM_MEDIACLEANER_SCAN_NO_RESPONSE'),
+            'expired'  => Text::_('COM_MEDIACLEANER_SCAN_SESSION_EXPIRED'),
+            'stale'    => Text::_('COM_MEDIACLEANER_SCAN_SESSION_STALE'),
+            'login'    => Text::_('COM_MEDIACLEANER_SCAN_LOGIN_AGAIN'),
+            'reload'   => Text::_('COM_MEDIACLEANER_SCAN_RELOAD_PAGE'),
+        ]); ?>;
+
+        var overlay = null, fill = null, label = null, button = null;
+        var scanId = '', budget = 8, failures = 0, busy = 0, running = false, needsReload = false;
+        var lastLabel = text.starting;
+
+        function showOverlay() {
+            overlay = document.createElement('div');
+            overlay.id = 'mc-rescan-overlay';
+
+            var track = document.createElement('div');
+            track.className = 'mc-rescan-bar-track';
+            fill = document.createElement('div');
+            fill.className = 'mc-rescan-bar-fill';
+            fill.style.width = '1%';
+            track.appendChild(fill);
+
+            label = document.createElement('div');
+            label.className = 'mc-rescan-label';
+            label.textContent = text.starting;
+
+            button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'btn btn-sm btn-secondary mc-rescan-resume';
+            button.hidden = true;
+            button.addEventListener('click', function () {
+                if (running) {
+                    return;
+                }
+
+                if (needsReload) {
+                    window.location.href = doneUrl;
+
+                    return;
+                }
+
+                running = true;
+                failures = 0;
+                busy = 0;
+                budget = 2;
+                overlay.classList.remove('mc-rescan-failed');
+                button.hidden = true;
+                label.textContent = lastLabel;
+                step();
+            });
+
+            overlay.appendChild(track);
+            overlay.appendChild(label);
+            overlay.appendChild(button);
+            slot.appendChild(overlay);
+
+            document.querySelector('.com-mediacleaner-compress').classList.add('mc-scanning');
+
+            try {
+                window.scrollTo({top: 0, behavior: 'smooth'});
+            } catch (e) {
+                window.scrollTo(0, 0);
+            }
+        }
+
+        function fail(message, buttonText, reload) {
+            running = false;
+            needsReload = !!reload;
+
+            if (reload) {
+                scanId = '';
+            }
+
+            overlay.classList.add('mc-rescan-failed');
+            label.textContent = message;
+            button.textContent = buttonText;
+            button.hidden = false;
+        }
+
+        function isLoginPage(result) {
+            if (result.url && /[?&]option=com_login\b/i.test(result.url)) {
+                return true;
+            }
+
+            var body = String(result.text || '');
+
+            return /name=["']?passwd["']?/i.test(body) || /id=["']?form-login["']?/i.test(body);
+        }
+
+        function describe(result) {
+            if (!result || typeof result.status === 'undefined') {
+                return text.network;
+            }
+
+            var snippet = String(result.text || '')
+                .replace(/<style[\s\S]*?<\/style>|<script[\s\S]*?<\/script>/gi, ' ')
+                .replace(/<[^>]+>/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .slice(0, 240);
+
+            return '(HTTP ' + result.status + (snippet ? ': ' + snippet : '') + ')';
+        }
+
+        function step() {
+            var body = new FormData();
+
+            body.append('option', 'com_mediacleaner');
+            body.append('task', 'files.scanStep');
+            body.append('scan_id', scanId);
+            body.append('budget', String(budget));
+            body.append(tokenName, '1');
+
+            fetch(endpoint, {
+                method: 'POST',
+                body: body,
+                credentials: 'same-origin',
+                headers: {'X-Requested-With': 'XMLHttpRequest'}
+            }).then(function (response) {
+                return response.text().then(function (t) {
+                    return {status: response.status, text: t, url: response.url || ''};
+                });
+            }).then(function (result) {
+                var data = null;
+
+                try {
+                    data = JSON.parse(result.text);
+                } catch (e) {
+                    data = null;
+                }
+
+                if (!data && isLoginPage(result)) {
+                    fail(text.expired, text.login, true);
+
+                    return;
+                }
+
+                if (data && data.error && data.reload) {
+                    fail(text.stale, text.reload, true);
+
+                    return;
+                }
+
+                if (data && data.error) {
+                    // "Verder gaan" then starts a fresh scan.
+                    scanId = '';
+                    fail(text.failed + ' ' + data.error, text.resume, false);
+
+                    return;
+                }
+
+                if (!data || result.status !== 200 || !data.scanId) {
+                    throw result;
+                }
+
+                scanId = data.scanId;
+
+                if (data.busy) {
+                    if (++busy > 60) {
+                        throw result;
+                    }
+
+                    window.setTimeout(step, 3000);
+
+                    return;
+                }
+
+                failures = 0;
+                busy = 0;
+                lastLabel = data.label || lastLabel;
+                fill.style.width = Math.max(1, Math.min(100, data.percent || 0)) + '%';
+                label.textContent = lastLabel;
+
+                if (data.done) {
+                    running = false;
+                    window.location.href = doneUrl;
+
+                    return;
+                }
+
+                step();
+            }).catch(function (result) {
+                if (++failures <= 4) {
+                    budget = Math.max(2, Math.floor(budget / 2));
+                    label.textContent = lastLabel + ' ' + text.retrying;
+                    window.setTimeout(step, 2500);
+
+                    return;
+                }
+
+                fail(text.failed + ' ' + describe(result), text.resume, false);
+            });
+        }
+
+        window.addEventListener('beforeunload', function (event) {
+            if (running) {
+                event.preventDefault();
+                event.returnValue = '';
+            }
+        });
+
+        // The toolbar button is rendered by Joomla core and would post
+        // the hidden adminForm (task files.rescan, one long request).
+        // Catching the click first starts the stepped scan instead.
+        window.addEventListener('click', function (event) {
+            var wrapper = document.getElementById('toolbar-refresh');
+
+            if (!wrapper || !(event.target instanceof Node) || !wrapper.contains(event.target)) {
+                return;
+            }
+
+            event.preventDefault();
+            event.stopImmediatePropagation();
+
+            // Already a progress bar on the page: a scan or a
+            // compression round is running - never start a second one.
+            if (running || document.getElementById('mc-rescan-overlay')) {
+                return;
+            }
+
+            running = true;
+            scanId = '';
+            budget = 8;
+            failures = 0;
+            busy = 0;
+            showOverlay();
+            step();
+        }, true);
     })();
 </script>

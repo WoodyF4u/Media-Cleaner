@@ -48,7 +48,10 @@ class FilesController extends BaseController
             $this->setMessage($e->getMessage(), 'error');
         }
 
-        $this->setRedirect(Route::_('index.php?option=com_mediacleaner&view=files', false));
+        // v2.9.5: started from the Verkleinen tab - go back there.
+        $view = $this->input->getCmd('return_view', '') === 'compress' ? 'compress' : 'files';
+
+        $this->setRedirect(Route::_('index.php?option=com_mediacleaner&view=' . $view, false));
     }
 
     /**

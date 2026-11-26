@@ -3,6 +3,18 @@
 Elke regel is ook een test die je na installatie kunt aflopen om te
 controleren of een functie daadwerkelijk is meegenomen.
 
+## 2.9.5
+
+- **Verkleinen: knop Scan opnieuw uitvoeren.** Het tabblad Verkleinen
+  heeft nu dezelfde knop **Scan opnieuw uitvoeren** in de werkbalk als
+  Opruimen. De scan loopt met dezelfde voortgangsbalk op het tabblad zelf;
+  als hij klaar is, laadt Verkleinen opnieuw met de nieuwe aantallen.
+  Test: open Verkleinen, klik op **Scan opnieuw uitvoeren** - de balk
+  loopt tot 100%, daarna staat "Scan voltooid" bovenaan en blijf je op
+  Verkleinen. Terwijl een verkleinronde loopt, doet de knop niets.
+- Is er nog geen scan gedaan, dan verwijst de melding op Verkleinen nu
+  naar deze knop.
+
 ## 2.9.4
 
 - **Linkcontrole: alleen wat een beheerder kan repareren.** Standaard

@@ -130,6 +130,14 @@ class HtmlView extends BaseHtmlView
     {
         ToolbarHelper::title(Text::_('COM_MEDIACLEANER_TAB_COMPRESS_TITLE'), 'images mediacleaner');
 
+        // v2.9.5: the same "Scan opnieuw uitvoeren" button as on the
+        // Opruimen tab - Verkleinen works from that scan's results. The
+        // template's script catches the click and runs the stepped scan
+        // (task files.scanStep) right here; without script the hidden
+        // adminForm in the template posts files.rescan, which comes back
+        // to this tab (return_view=compress).
+        ToolbarHelper::custom('files.rescan', 'refresh', 'refresh', 'COM_MEDIACLEANER_RESCAN', false);
+
         // Same order and reasoning as the Files view (Options docks
         // right, Help right after it).
         if (Factory::getApplication()->getIdentity()->authorise('core.admin', 'com_mediacleaner')) {
