@@ -5,15 +5,15 @@
         <description>Beheer alle mediabestanden overzichtelijk: vind ongebruikte bestanden, bekijk waar ze worden gebruikt, verwijder ze veilig, maak grote JPG's, PNG's en PDF's kleiner of zet ze om naar WebP, en vind en repareer links naar ontbrekende bestanden en verdwenen websites. --- Manage all media files efficiently: find unused files, see where they are used, delete them safely, make large JPGs, PNGs and PDFs smaller or convert them to WebP, and find and repair links to missing files and websites that are gone. --- Made by Wouter (WoodyF4u). Questions, bug reports or feature requests? Please open an issue on GitHub: https://github.com/WoodyF4u/Media-Cleaner/issues</description>
         <element>com_mediacleaner</element>
         <type>component</type>
-        <version>2.9.5</version>
+        <version>2.9.6</version>
         <infourl title="Compact Media Cleaner op GitHub">https://github.com/WoodyF4u/Media-Cleaner</infourl>
         <downloads>
-            <downloadurl type="full" format="zip">https://github.com/WoodyF4u/Media-Cleaner/releases/download/v2.9.5/com_mediacleaner_v2.9.5.zip</downloadurl>
+            <downloadurl type="full" format="zip">https://github.com/WoodyF4u/Media-Cleaner/releases/download/v2.9.6/com_mediacleaner_v2.9.6.zip</downloadurl>
         </downloads>
         <tags>
             <tag>stable</tag>
         </tags>
-        <sha256>a3cb14db14c7c12ccbcc29b83741215bae2a1c7f82fe240018159d87b243e67e</sha256>
+        <sha256>f2f2a10e638df31b9303568fdb747c0ee824777e89b96d08c12f29f29a5f86ba</sha256>
         <maintainer>Wouter (WoodyF4u)</maintainer>
         <maintainerurl>https://github.com/WoodyF4u/Media-Cleaner</maintainerurl>
         <targetplatform name="joomla" version="6.[0-9]+"/>
