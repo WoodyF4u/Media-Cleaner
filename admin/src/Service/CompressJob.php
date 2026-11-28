@@ -105,6 +105,7 @@ class CompressJob
             'pdf_dpi'         => min(600, max(72, (int) $p->get('compress_pdf_dpi', 200))),
             'pdf_quality'     => min(100, max(30, (int) $p->get('compress_pdf_quality', 80))),
             'use_ghostscript' => (int) $p->get('compress_use_ghostscript', 1),
+            'image_engine'    => $p->get('compress_image_engine', 'auto') === 'gd' ? 'gd' : 'auto',
         ];
     }
 

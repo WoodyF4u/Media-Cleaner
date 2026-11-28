@@ -279,6 +279,22 @@ td.mc-thumb-cell img {
     color: var(--bs-body-color, #1a1a1a);
     font-size: 13px;
 }
+/* v2.9.6: file-name search + "Bestandssoort" filter on Opruimen */
+.mc-search-input {
+    padding: 5px 10px;
+    border-radius: 4px;
+    border: 1px solid var(--bs-border-color, #ccc);
+    background: var(--bs-body-bg, #fff);
+    color: var(--bs-body-color, #1a1a1a);
+    font-size: 13px;
+    min-width: 240px;
+}
+.mc-search-clear {
+    font-size: 13px;
+}
+.mc-file-type-label {
+    margin-left: 12px;
+}
 .mc-select-all-matching-label {
     display: inline-flex;
     align-items: center;

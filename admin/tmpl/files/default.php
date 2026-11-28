@@ -175,6 +175,64 @@ $extensionFilterOptions = function () {
     return $options;
 };
 
+/**
+ * v2.9.6: options for the "Bestandssoort" dropdown - one line per kind
+ * (Afbeeldingen, Video, ...) plus, per kind, its individual extensions
+ * as an optgroup. Every kind is always listed (also with 0), so the
+ * chosen value can never vanish from the list and leave the user
+ * looking at an unexplained empty table.
+ *
+ * @return  string
+ */
+$fileTypeOptions = function () {
+    $kindLabels = [
+        'image'    => Text::_('COM_MEDIACLEANER_FILE_TYPE_IMAGE'),
+        'video'    => Text::_('COM_MEDIACLEANER_FILE_TYPE_VIDEO'),
+        'audio'    => Text::_('COM_MEDIACLEANER_FILE_TYPE_AUDIO'),
+        'document' => Text::_('COM_MEDIACLEANER_FILE_TYPE_DOCUMENT'),
+    ];
+    $groups = $this->fileTypeCounts['groups'] ?? [];
+    $exts   = $this->fileTypeCounts['extensions'] ?? [];
+    $total  = array_sum($groups);
+
+    $options = '<option value=""' . ($this->fileType === '' ? ' selected' : '') . '>'
+        . htmlspecialchars(Text::_('COM_MEDIACLEANER_FILE_TYPE_ALL')) . ' (' . (int) $total . ')</option>';
+
+    foreach ($kindLabels as $kind => $label) {
+        $options .= '<option value="' . $kind . '"' . ($this->fileType === $kind ? ' selected' : '') . '>'
+            . htmlspecialchars($label) . ' (' . (int) ($groups[$kind] ?? 0) . ')</option>';
+    }
+
+    foreach ($kindLabels as $kind => $label) {
+        $inKind = array_intersect_key($exts, array_flip(\Joomla\Component\Mediacleaner\Administrator\Model\FilesModel::FILE_TYPE_GROUPS[$kind]));
+        $chosen = strpos($this->fileType, 'ext:') === 0 ? substr($this->fileType, 4) : '';
+
+        // Keep a chosen extension selectable even when it has 0 files now.
+        if ($chosen !== '' && !isset($inKind[$chosen]) && in_array($chosen, \Joomla\Component\Mediacleaner\Administrator\Model\FilesModel::FILE_TYPE_GROUPS[$kind], true)) {
+            $inKind[$chosen] = 0;
+        }
+
+        if (empty($inKind)) {
+            continue;
+        }
+
+        ksort($inKind);
+        $options .= '<optgroup label="' . htmlspecialchars($label) . '">';
+
+        foreach ($inKind as $ext => $count) {
+            $value    = 'ext:' . $ext;
+            $options .= '<option value="' . htmlspecialchars($value) . '"' . ($this->fileType === $value ? ' selected' : '') . '>'
+                . '.' . htmlspecialchars($ext) . ' (' . (int) $count . ')</option>';
+        }
+
+        $options .= '</optgroup>';
+    }
+
+    return $options;
+};
+
+$filterBaseUrl = Route::_('index.php?option=com_mediacleaner&view=files&filter_linked=' . $this->filterLinked . '&limitstart=0', false);
+
 ?>
 <form action="<?php echo Route::_('index.php?option=com_mediacleaner&view=files'); ?>" method="post" name="adminForm" id="adminForm">
 
@@ -238,6 +296,23 @@ $extensionFilterOptions = function () {
         </div>
     <?php endif; ?>
 
+    <?php if ($this->lastScan) : ?>
+        <div class="mc-actions-bar mc-search-bar">
+            <label for="mc-search-input" class="mc-bulk-label"><?php echo Text::_('COM_MEDIACLEANER_SEARCH_LABEL'); ?></label>
+            <input type="search" id="mc-search-input" class="mc-search-input" value="<?php echo htmlspecialchars($this->search); ?>"
+                   placeholder="<?php echo htmlspecialchars(Text::_('COM_MEDIACLEANER_SEARCH_PLACEHOLDER')); ?>" maxlength="100" autocomplete="off">
+            <button type="button" id="mc-search-apply" class="mc-btn mc-btn-search"><?php echo Text::_('COM_MEDIACLEANER_SEARCH_BUTTON'); ?></button>
+            <?php if ($this->search !== '' || $this->fileType !== '') : ?>
+                <a href="<?php echo htmlspecialchars($filterBaseUrl . '&search=&file_type='); ?>" class="mc-search-clear"><?php echo Text::_('COM_MEDIACLEANER_SEARCH_CLEAR'); ?></a>
+            <?php endif; ?>
+
+            <label for="mc-file-type-select" class="mc-bulk-label mc-file-type-label"><?php echo Text::_('COM_MEDIACLEANER_FILE_TYPE_LABEL'); ?></label>
+            <select id="mc-file-type-select" class="mc-bulk-select">
+                <?php echo $fileTypeOptions(); ?>
+            </select>
+        </div>
+    <?php endif; ?>
+
     <?php if ($this->lastScan && !empty($this->extensionFilterCounts)) : ?>
         <div class="mc-actions-bar mc-extension-filter-bar">
             <label for="mc-extension-filter-select" class="mc-bulk-label">
@@ -270,15 +345,19 @@ $extensionFilterOptions = function () {
 
     <?php if ($this->lastScan && $this->systemAssetFileCount > 0) : ?>
         <div class="mc-actions-bar">
-            <form action="<?php echo Route::_('index.php?option=com_mediacleaner&view=files'); ?>" method="post" onsubmit="return confirm('<?php echo addslashes(Text::sprintf('COM_MEDIACLEANER_CONFIRM_SYSTEM_ASSET_IGNORE', (int) $this->systemAssetFileCount)); ?>');">
-                <?php echo Text::sprintf('COM_MEDIACLEANER_SYSTEM_ASSET_BAR_LABEL', (int) $this->systemAssetFileCount); ?>
-                <button type="submit" class="mc-btn mc-btn-bulk-ignore" id="mc-system-asset-apply-btn">
-                    <?php echo Text::_('COM_MEDIACLEANER_SYSTEM_ASSET_BAR_BUTTON'); ?>
-                </button>
-                <input type="hidden" name="filter_linked" value="<?php echo htmlspecialchars($this->filterLinked); ?>">
-                <input type="hidden" name="task" value="files.ignoreSystemAssets">
-                <?php echo HTMLHelper::_('form.token'); ?>
-            </form>
+            <?php // v2.9.6: this used to be its own <form> nested inside
+                  // adminForm. Browsers ignore a nested <form> tag but DO
+                  // honour its </form>, which closed adminForm right here -
+                  // so the checkboxes, task field and limitstart further
+                  // down fell outside it (bulk actions and paging broke on
+                  // Niet-gekoppeld whenever this bar was shown) and the
+                  // confirm question never appeared. Now a plain button
+                  // that submits adminForm itself, see the script below. ?>
+            <?php echo Text::sprintf('COM_MEDIACLEANER_SYSTEM_ASSET_BAR_LABEL', (int) $this->systemAssetFileCount); ?>
+            <button type="button" class="mc-btn mc-btn-bulk-ignore" id="mc-system-asset-apply-btn"
+                    data-confirm="<?php echo htmlspecialchars(Text::sprintf('COM_MEDIACLEANER_CONFIRM_SYSTEM_ASSET_IGNORE', (int) $this->systemAssetFileCount)); ?>">
+                <?php echo Text::_('COM_MEDIACLEANER_SYSTEM_ASSET_BAR_BUTTON'); ?>
+            </button>
         </div>
     <?php endif; ?>
 
@@ -491,12 +570,70 @@ $extensionFilterOptions = function () {
 <input type="hidden" name="task" id="mc-f-task" value="">
 <input type="hidden" name="extension_hint" id="mc-f-extension-hint" value="<?php echo htmlspecialchars($this->extensionHint); ?>">
 <input type="hidden" name="system_asset_filter" id="mc-f-system-asset-filter" value="<?php echo htmlspecialchars($this->systemAssetFilter); ?>">
+<input type="hidden" name="search" value="<?php echo htmlspecialchars($this->search); ?>">
+<input type="hidden" name="file_type" value="<?php echo htmlspecialchars($this->fileType); ?>">
 <input type="hidden" name="filter_linked" value="<?php echo htmlspecialchars($this->filterLinked); ?>">
 <input type="hidden" name="select_all_matching" id="mc-f-select-all-matching-field" value="0">
 <input type="hidden" name="boxchecked" value="0">
 <input type="hidden" name="limitstart" id="limitstart" value="<?php echo (int) $this->limitstart; ?>">
 <?php echo HTMLHelper::_('form.token'); ?>
 </form>
+
+<?php if ($this->lastScan && !$this->hideContentForRescan) : ?>
+    <script>
+        (function () {
+            var baseUrl = '<?php echo addslashes($filterBaseUrl); ?>';
+            var input   = document.getElementById('mc-search-input');
+            var button  = document.getElementById('mc-search-apply');
+            var type    = document.getElementById('mc-file-type-select');
+
+            function applySearch() {
+                window.location = baseUrl + '&search=' + encodeURIComponent(input.value.trim());
+            }
+
+            if (input && button) {
+                button.addEventListener('click', applySearch);
+
+                // Enter must not submit adminForm (that form also carries
+                // bulk-action fields) - it only applies the search.
+                input.addEventListener('keydown', function (event) {
+                    if (event.key === 'Enter') {
+                        event.preventDefault();
+                        applySearch();
+                    }
+                });
+
+                // The x in a type="search" box clears it; when a search
+                // was active, show the full list again straight away.
+                input.addEventListener('search', function () {
+                    if (input.value === '' && <?php echo $this->search !== '' ? 'true' : 'false'; ?>) {
+                        applySearch();
+                    }
+                });
+            }
+
+            if (type) {
+                type.addEventListener('change', function () {
+                    window.location = baseUrl + '&file_type=' + encodeURIComponent(type.value);
+                });
+            }
+
+            var sysBtn = document.getElementById('mc-system-asset-apply-btn');
+
+            if (sysBtn) {
+                sysBtn.addEventListener('click', function () {
+                    if (!confirm(sysBtn.getAttribute('data-confirm'))) {
+                        return;
+                    }
+
+                    var form = document.getElementById('adminForm');
+                    document.getElementById('mc-f-task').value = 'files.ignoreSystemAssets';
+                    form.submit();
+                });
+            }
+        })();
+    </script>
+<?php endif; ?>
 
 <?php if ($this->lastScan && !empty($this->extensionFilterCounts)) : ?>
     <script>

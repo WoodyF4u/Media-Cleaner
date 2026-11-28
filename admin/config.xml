@@ -96,6 +96,17 @@
             <option value="0">JNO</option>
             <option value="1">JYES</option>
         </field>
+        <field
+            name="compress_image_engine"
+            type="list"
+            label="COM_MEDIACLEANER_CONFIG_IMAGE_ENGINE_LABEL"
+            description="COM_MEDIACLEANER_CONFIG_IMAGE_ENGINE_DESC"
+            default="auto"
+            filter="cmd"
+        >
+            <option value="auto">COM_MEDIACLEANER_CONFIG_IMAGE_ENGINE_AUTO</option>
+            <option value="gd">COM_MEDIACLEANER_CONFIG_IMAGE_ENGINE_GD</option>
+        </field>
         <field name="storage_path" type="text" label="COM_MEDIACLEANER_CONFIG_STORAGE_LABEL" description="COM_MEDIACLEANER_CONFIG_STORAGE_DESC" default="" filter="string" />
     </fieldset>
     <fieldset name="permissions" label="JCONFIG_PERMISSIONS_LABEL" description="JCONFIG_PERMISSIONS_DESC">

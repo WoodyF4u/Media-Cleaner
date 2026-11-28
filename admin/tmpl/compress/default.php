@@ -197,7 +197,9 @@ $pageUrl = function ($start) use ($h) {
                 <?php else : ?>
                     <li><?php echo $h(Text::_('COM_MEDIACLEANER_COMPRESS_NOTE_NO_WEBP')); ?></li>
                 <?php endif; ?>
-                <li><?php echo $h(Text::_('COM_MEDIACLEANER_COMPRESS_NOTE_META')); ?></li>
+                <?php $mcImagick = $this->capabilities['imagick'] && ($this->settings['image_engine'] ?? 'auto') !== 'gd'; ?>
+                <li><?php echo $h(Text::_($mcImagick ? 'COM_MEDIACLEANER_COMPRESS_NOTE_ENGINE_IMAGICK' : 'COM_MEDIACLEANER_COMPRESS_NOTE_ENGINE_GD')); ?></li>
+                <li><?php echo $h(Text::_($mcImagick ? 'COM_MEDIACLEANER_COMPRESS_NOTE_META_IMAGICK' : 'COM_MEDIACLEANER_COMPRESS_NOTE_META')); ?></li>
             </ul>
 
             <button type="button" class="btn btn-primary" id="mc-compress-start" <?php echo !$this->capabilities['gd'] || $this->storage['root'] === '' ? 'disabled' : ''; ?>>

@@ -156,11 +156,18 @@ class FilesController extends BaseController
             $systemAssetFilter = '';
         }
 
+        // v2.9.6: the hidden search/file_type fields carry the filter
+        // that is actually APPLIED to the list on screen - never the
+        // text still being typed in the search box - so "alle N over
+        // alle pagina's" acts on exactly the files that were shown.
+        $search   = trim($this->input->getString('search', ''));
+        $fileType = \Joomla\Component\Mediacleaner\Administrator\Model\FilesModel::normaliseFileType($this->input->getString('file_type', ''));
+
         /** @var \Joomla\Component\Mediacleaner\Administrator\Model\FilesModel $model */
         $model = $this->getModel('Files');
 
         return [
-            'ids'         => $model->getIdsForFilter($filterLinked, $extensionHint, $excludeProtected, $systemAssetFilter),
+            'ids'         => $model->getIdsForFilter($filterLinked, $extensionHint, $excludeProtected, $systemAssetFilter, $search, $fileType),
             'filterBased' => true,
         ];
     }

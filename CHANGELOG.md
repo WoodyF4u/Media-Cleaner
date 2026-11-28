@@ -3,6 +3,52 @@
 Elke regel is ook een test die je na installatie kunt aflopen om te
 controleren of een functie daadwerkelijk is meegenomen.
 
+## 2.9.6
+
+- **Opruimen: zoeken op bestandsnaam.** Onder de tabbladen staat een
+  zoekvak. Typ een deel van een bestandsnaam en klik op **Zoeken** (of
+  druk op Enter): de lijst, het aantal en de totale grootte tonen alleen
+  nog bestanden waarvan de naam die tekst bevat, hoofdletters maken niet
+  uit. Test: zoek op "logo" - alleen bestanden met "logo" in de naam
+  blijven over.
+- **Opruimen: filter op bestandssoort.** Naast het zoekvak staat
+  **Bestandssoort**: Afbeeldingen, Video, Audio of Documenten (PDF), en
+  per soort ook de losse extensies (.jpg, .png, ...). Achter elke keuze
+  staat hoeveel bestanden dat oplevert op het huidige tabblad. Test: kies
+  Documenten (PDF) - alleen PDF's blijven over.
+- Zoekterm en bestandssoort blijven staan als je van tabblad wisselt
+  (ze staan altijd zichtbaar in beeld) en werken samen met de andere
+  filters en met "Selecteer alle N (alle pagina's)": die actie geldt dan
+  precies voor de gevonden bestanden. **Zoeken en bestandssoort wissen**
+  zet beide terug. Test: zoek op "logo", wissel naar Niet-gekoppeld - de
+  zoekterm staat er nog.
+- **Reparatie:** op Niet-gekoppeld werkten de bulkacties en het bladeren
+  niet als de knop **Zet systeembestanden apart** in beeld stond (die knop
+  stond in een eigen formulier binnen het hoofdformulier, waardoor de
+  browser het hoofdformulier te vroeg afsloot). Ook vroeg die knop niet om
+  bevestiging. Test: open Niet-gekoppeld waar die knop staat, vink twee
+  bestanden aan en kies Negeren - beide verdwijnen naar Genegeerd; klik op
+  **Zet systeembestanden apart** - er komt eerst een bevestigingsvraag.
+
+- **Verkleinen: Imagick.** Heeft de server de PHP-uitbreiding Imagick,
+  dan worden JPG's en PNG's daarmee verkleind en omgezet, met GD als
+  terugval per bestand. Voordelen: scherper verkleinen (Lanczos), het
+  kleurprofiel blijft behouden (foto's van telefoons en camera's met een
+  breed kleurbereik worden niet meer flets), alle acht EXIF-draairichtingen
+  inclusief gespiegelde, en CMYK-JPG's worden netjes naar RGB omgezet.
+  Grote afbeeldingen hoeven niet meer in PHP's geheugen te passen.
+  Nieuwe optie in Opties, tabblad Verkleinen: **Beeldbewerking**
+  (Automatisch / Alleen GD). Test: open Verkleinen - onder de knop staat
+  "Afbeeldingen worden bewerkt met Imagick" (of GD als de server geen
+  Imagick heeft). Verklein een iPhone-foto en vergelijk de kleuren met
+  het origineel.
+- **Verkleinen: meer geheugen vragen in plaats van overslaan.** Past een
+  afbeelding (bij GD) of PDF niet in het geheugen, dan vraagt Compact
+  Media Cleaner eerst om een hogere memory_limit (tot maximaal 1 GB) en
+  slaat het bestand pas over als dat niet lukt. Test: bestanden die eerder
+  met "te weinig geheugen" werden overgeslagen, opnieuw proberen met
+  **Ook de ... eerder overgeslagen bestanden opnieuw proberen**.
+
 ## 2.9.5
 
 - **Verkleinen: knop Scan opnieuw uitvoeren.** Het tabblad Verkleinen

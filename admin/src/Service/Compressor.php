@@ -54,6 +54,7 @@ class Compressor
             'pdf_dpi'         => 200,
             'pdf_quality'     => 80,
             'use_ghostscript' => 1,
+            'image_engine'    => 'auto',
         ];
 
         $this->originalsDir = rtrim($originalsDir, '/');
@@ -62,7 +63,12 @@ class Compressor
     /**
      * What this server can do.
      *
-     * @return  array  ['gd' => bool, 'webp' => bool, 'exif' => bool, 'ghostscript' => bool, 'zip' => bool]
+     * v2.9.6: 'imagick' added - when the PHP extension Imagick can read
+     * and write JPEG and PNG, images are processed with it (better
+     * resizing, colour profile kept), with GD as the fallback. 'webp'
+     * is true when either of the two can write WebP.
+     *
+     * @return  array  ['gd' => bool, 'imagick' => bool, 'webp' => bool, 'exif' => bool, 'ghostscript' => bool, 'zip' => bool]
      */
     public static function capabilities()
     {
@@ -70,11 +76,69 @@ class Compressor
 
         return [
             'gd'          => !empty($gd['JPEG Support']) && !empty($gd['PNG Support']),
-            'webp'        => !empty($gd['WebP Support']) && \function_exists('imagewebp'),
+            'imagick'     => self::imagickFormats() !== [],
+            'webp'        => self::gdWebp() || \in_array('WEBP', self::imagickFormats(), true),
             'exif'        => \function_exists('exif_read_data'),
             'ghostscript' => self::ghostscript() !== null,
             'zip'         => class_exists('ZipArchive'),
         ];
+    }
+
+    /**
+     * v2.9.6: whether GD itself can write WebP.
+     *
+     * @return  boolean
+     */
+    protected static function gdWebp()
+    {
+        $gd = \function_exists('gd_info') ? gd_info() : [];
+
+        return !empty($gd['WebP Support']) && \function_exists('imagewebp');
+    }
+
+    /**
+     * v2.9.6: the formats Imagick can handle here, upper case - or an
+     * empty list when Imagick is missing or cannot do both JPEG and PNG
+     * (then it is not used at all).
+     *
+     * @return  array
+     */
+    protected static function imagickFormats()
+    {
+        static $formats = null;
+
+        if ($formats !== null) {
+            return $formats;
+        }
+
+        $formats = [];
+
+        if (!\extension_loaded('imagick') || !class_exists('Imagick')) {
+            return $formats;
+        }
+
+        try {
+            $list = array_map('strtoupper', \Imagick::queryFormats());
+        } catch (\Throwable $e) {
+            return $formats;
+        }
+
+        if (\in_array('JPEG', $list, true) && \in_array('PNG', $list, true)) {
+            $formats = $list;
+        }
+
+        return $formats;
+    }
+
+    /**
+     * v2.9.6: use Imagick for this round? Only when it is available and
+     * the Options setting is not "Alleen GD".
+     *
+     * @return  boolean
+     */
+    protected function useImagick()
+    {
+        return ($this->settings['image_engine'] ?? 'auto') !== 'gd' && self::imagickFormats() !== [];
     }
 
     /**
@@ -229,31 +293,43 @@ class Compressor
 
         [$w, $h]        = $info;
         $base['old_px'] = $w . 'x' . $h;
+        $tmp            = $abs . '.mediacleaner-tmp';
 
-        if (!$this->enoughMemory($w, $h)) {
-            return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_MEMORY', $w . 'x' . $h);
+        // v2.9.6: Imagick first; null means it could not do this file,
+        // and then GD below gets its turn exactly as before.
+        $done = $this->useImagick() ? $this->imagickToFile($abs, $tmp, 'jpeg', false) : null;
+
+        if ($done !== null) {
+            $scaled         = $done['scaled'];
+            $base['new_px'] = $done['px'];
+        } else {
+            if (!$this->enoughMemory($w, $h)) {
+                return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_MEMORY', $w . 'x' . $h);
+            }
+
+            $img = @imagecreatefromjpeg($abs);
+
+            if (!$img) {
+                return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_UNREADABLE');
+            }
+
+            $scaled = max($w, $h) > $this->settings['max_pixels'];
+            $img    = $this->rotateByExif($this->scale($img), $abs);
+
+            $base['new_px'] = imagesx($img) . 'x' . imagesy($img);
+
+            imageinterlace($img, true);
+            $ok = imagejpeg($img, $tmp, (int) $this->settings['jpg_quality']);
+            imagedestroy($img);
+
+            if (!$ok) {
+                @unlink($tmp);
+            }
         }
 
-        $img = @imagecreatefromjpeg($abs);
-
-        if (!$img) {
-            return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_UNREADABLE');
-        }
-
-        $scaled = max($w, $h) > $this->settings['max_pixels'];
-        $img    = $this->rotateByExif($this->scale($img), $abs);
-
-        $base['new_px'] = imagesx($img) . 'x' . imagesy($img);
-
-        $tmp = $abs . '.mediacleaner-tmp';
-        imageinterlace($img, true);
-        $ok = imagejpeg($img, $tmp, (int) $this->settings['jpg_quality']);
-        imagedestroy($img);
         clearstatcache();
 
-        if (!$ok || !is_file($tmp)) {
-            @unlink($tmp);
-
+        if (!is_file($tmp)) {
             return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_WRITE');
         }
 
@@ -301,21 +377,33 @@ class Compressor
             return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_CHOICE');
         }
 
-        if (!$this->enoughMemory($w, $h)) {
-            return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_MEMORY', $w . 'x' . $h);
+        // Transparent or not? The header says "certainly not" for most
+        // photos-as-PNG; only otherwise look at the pixels - with
+        // Imagick when possible (v2.9.6), else with GD as before.
+        $img         = null;
+        $transparent = $this->pngMayBeTransparent($abs) ? null : false;
+
+        if ($transparent === null && $this->useImagick()) {
+            $transparent = $this->imagickHasTransparency($abs);
         }
 
-        $img = @imagecreatefrompng($abs);
+        if ($transparent === null) {
+            if (!$this->enoughMemory($w, $h)) {
+                return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_MEMORY', $w . 'x' . $h);
+            }
 
-        if (!$img) {
-            return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_UNREADABLE');
+            $img = @imagecreatefrompng($abs);
+
+            if (!$img) {
+                return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_UNREADABLE');
+            }
+
+            $transparent = $this->hasTransparency($img);
         }
-
-        $transparent = $this->pngMayBeTransparent($abs) && $this->hasTransparency($img);
 
         if ($transparent) {
             if ($alphaChoice !== 'webp') {
-                imagedestroy($img);
+                $img && imagedestroy($img);
 
                 return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_TRANSPARENT');
             }
@@ -324,7 +412,7 @@ class Compressor
         }
 
         if ($choice === 'skip') {
-            imagedestroy($img);
+            $img && imagedestroy($img);
 
             return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_CHOICE');
         }
@@ -338,9 +426,32 @@ class Compressor
         $target         = preg_replace('~\.png$~i', '.jpg', $relative);
 
         if (file_exists(JPATH_ROOT . '/' . $target)) {
-            imagedestroy($img);
+            $img && imagedestroy($img);
 
             return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_TARGET_EXISTS', basename($target));
+        }
+
+        $targetAbs = JPATH_ROOT . '/' . $target;
+        $tmp       = $targetAbs . '.mediacleaner-tmp';
+        $done      = $this->useImagick() ? $this->imagickToFile($abs, $tmp, 'jpeg', false) : null;
+
+        if ($done !== null) {
+            $img && imagedestroy($img);
+            $base['new_px'] = $done['px'];
+
+            return $this->finishConversion($tmp, $targetAbs, $target, true, $base);
+        }
+
+        if (!$img) {
+            if (!$this->enoughMemory($w, $h)) {
+                return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_MEMORY', $w . 'x' . $h);
+            }
+
+            $img = @imagecreatefrompng($abs);
+
+            if (!$img) {
+                return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_UNREADABLE');
+            }
         }
 
         $flat = imagecreatetruecolor($w, $h);
@@ -351,8 +462,6 @@ class Compressor
         $flat           = $this->scale($flat);
         $base['new_px'] = imagesx($flat) . 'x' . imagesy($flat);
 
-        $targetAbs = JPATH_ROOT . '/' . $target;
-        $tmp       = $targetAbs . '.mediacleaner-tmp';
         imageinterlace($flat, true);
         $ok = imagejpeg($flat, $tmp, (int) $this->settings['jpg_quality']);
         imagedestroy($flat);
@@ -387,35 +496,34 @@ class Compressor
         [$w, $h]        = $info;
         $base['old_px'] = $w . 'x' . $h;
 
-        if (!$this->enoughMemory($w, $h)) {
-            return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_MEMORY', $w . 'x' . $h);
-        }
-
-        $img = @imagecreatefromjpeg($abs);
-
-        if (!$img) {
-            return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_UNREADABLE');
-        }
-
-        return $this->writeWebp($relative, $this->rotateByExif($img, $abs), $base, false);
+        // v2.9.6: with Imagick, writeWebp() reads the file itself and
+        // only loads it into GD when Imagick fails.
+        return $this->writeWebp($relative, null, $base, false);
     }
 
     /**
-     * Write $img (any source) as "<name>.webp" next to $relative.
+     * Write the image as "<name>.webp" next to $relative.
      *
-     * @param   string     $relative
-     * @param   \GdImage   $img
-     * @param   array      $base
-     * @param   boolean    $keepAlpha
+     * v2.9.6: $img may be null - then the file is read from disk, by
+     * Imagick when possible, else by GD. A GD image that was already
+     * loaded (to check transparency) is used directly when Imagick is
+     * not available or fails.
+     *
+     * @param   string         $relative
+     * @param   \GdImage|null  $img
+     * @param   array          $base
+     * @param   boolean        $keepAlpha
      *
      * @return  array
      */
     protected function writeWebp($relative, $img, array $base, $keepAlpha)
     {
         $base['action'] = 'to_webp';
+        $abs            = JPATH_ROOT . '/' . $relative;
+        $imagickWebp    = $this->useImagick() && \in_array('WEBP', self::imagickFormats(), true);
 
-        if (!self::capabilities()['webp']) {
-            imagedestroy($img);
+        if (!$imagickWebp && !self::gdWebp()) {
+            $img && imagedestroy($img);
 
             return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_NO_WEBP');
         }
@@ -423,29 +531,65 @@ class Compressor
         $target = preg_replace('~\.(png|jpe?g)$~i', '.webp', $relative);
 
         if ($target === $relative || file_exists(JPATH_ROOT . '/' . $target)) {
-            imagedestroy($img);
+            $img && imagedestroy($img);
 
             return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_TARGET_EXISTS', basename($target));
         }
 
-        if ($keepAlpha) {
-            $img = $this->scaleKeepingAlpha($img);
-            imagealphablending($img, false);
-            imagesavealpha($img, true);
-        } else {
-            if (!imageistruecolor($img)) {
-                imagepalettetotruecolor($img);
-            }
-
-            $img = $this->scale($img);
-        }
-
-        $base['new_px'] = imagesx($img) . 'x' . imagesy($img);
-
         $targetAbs = JPATH_ROOT . '/' . $target;
         $tmp       = $targetAbs . '.mediacleaner-tmp';
-        $ok        = imagewebp($img, $tmp, (int) $this->settings['webp_quality']);
-        imagedestroy($img);
+        $done      = $imagickWebp ? $this->imagickToFile($abs, $tmp, 'webp', $keepAlpha) : null;
+
+        if ($done !== null) {
+            $img && imagedestroy($img);
+            $base['new_px'] = $done['px'];
+            $ok             = true;
+        } else {
+            if (!self::gdWebp()) {
+                $img && imagedestroy($img);
+
+                return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_NO_WEBP');
+            }
+
+            if (!$img) {
+                $info = @getimagesize($abs);
+
+                if (!$info) {
+                    return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_INVALID');
+                }
+
+                if (!$this->enoughMemory($info[0], $info[1])) {
+                    return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_MEMORY', $info[0] . 'x' . $info[1]);
+                }
+
+                $img = $info[2] === IMAGETYPE_JPEG ? @imagecreatefromjpeg($abs) : @imagecreatefrompng($abs);
+
+                if (!$img) {
+                    return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_UNREADABLE');
+                }
+
+                if ($info[2] === IMAGETYPE_JPEG) {
+                    $img = $this->rotateByExif($img, $abs);
+                }
+            }
+
+            if ($keepAlpha) {
+                $img = $this->scaleKeepingAlpha($img);
+                imagealphablending($img, false);
+                imagesavealpha($img, true);
+            } else {
+                if (!imageistruecolor($img)) {
+                    imagepalettetotruecolor($img);
+                }
+
+                $img = $this->scale($img);
+            }
+
+            $base['new_px'] = imagesx($img) . 'x' . imagesy($img);
+
+            $ok = imagewebp($img, $tmp, (int) $this->settings['webp_quality']);
+            imagedestroy($img);
+        }
 
         // Some GD builds write an odd trailing byte for odd-sized files;
         // a WebP that does not read back is never used.
@@ -454,6 +598,221 @@ class Compressor
         }
 
         return $this->finishConversion($tmp, $targetAbs, $target, $ok, $base);
+    }
+
+    // ------------------------------------------------------------------
+    // Imagick (v2.9.6)
+    // ------------------------------------------------------------------
+
+    /**
+     * Read an image with Imagick from its bytes - never from its file
+     * name, because ImageMagick gives characters such as [ ] : and %
+     * in a file name a meaning of their own. Only the first frame.
+     *
+     * @param   string  $abs
+     *
+     * @return  \Imagick
+     *
+     * @throws  \RuntimeException
+     */
+    protected function imagickRead($abs)
+    {
+        $data = @file_get_contents($abs);
+
+        if ($data === false || $data === '') {
+            throw new \RuntimeException('unreadable');
+        }
+
+        $im = new \Imagick();
+        $im->readImageBlob($data);
+        unset($data);
+
+        if ($im->getNumberImages() > 1) {
+            $im->setIteratorIndex(0);
+            $first = $im->getImage();
+            $im->clear();
+            $im = $first;
+        }
+
+        return $im;
+    }
+
+    /**
+     * Imagick version of the whole "read, turn upright, shrink, save"
+     * step. Writes $tmp; the callers do the gain check and put it in
+     * place, exactly as for GD.
+     *
+     * Compared to GD: Lanczos resizing (sharper), all eight EXIF
+     * orientations, and the colour profile (ICC) is kept, so photos
+     * from phones and cameras with a wide colour space (Display P3,
+     * Adobe RGB) keep their colours. Other metadata (EXIF, GPS, XMP,
+     * comments) is removed, as with GD. CMYK is converted to RGB.
+     *
+     * @param   string   $abs        Source file.
+     * @param   string   $tmp        File to write.
+     * @param   string   $format     'jpeg' or 'webp'.
+     * @param   boolean  $keepAlpha  WebP only: keep transparency.
+     *
+     * @return  array|null  ['scaled' => bool, 'px' => 'WxH'], or null when
+     *                      Imagick could not do it (nothing left behind).
+     */
+    protected function imagickToFile($abs, $tmp, $format, $keepAlpha)
+    {
+        $im = null;
+
+        try {
+            $im = $this->imagickRead($abs);
+            $this->imagickOrient($im);
+
+            if ($im->getImageColorspace() === \Imagick::COLORSPACE_CMYK) {
+                $im->transformImageColorspace(\Imagick::COLORSPACE_SRGB);
+
+                // The CMYK profile no longer fits the RGB pixels.
+                $im->removeImageProfile('icc');
+            }
+
+            // Keep only the colour profile.
+            $profiles = $im->getImageProfiles('icc', true);
+            $im->stripImage();
+
+            if (($format === 'jpeg' || !$keepAlpha) && $im->getImageAlphaChannel()) {
+                $im->setImageBackgroundColor('white');
+                $flat = $im->mergeImageLayers(\Imagick::LAYERMETHOD_FLATTEN);
+                $im->clear();
+                $im = $flat;
+            }
+
+            // Put the profile back as-is (no colour conversion: the
+            // image has no profile at this point, so this only attaches it).
+            if (!empty($profiles['icc']) && !$im->getImageProfiles('icc', false)) {
+                $im->profileImage('icc', $profiles['icc']);
+            }
+
+            $w      = $im->getImageWidth();
+            $h      = $im->getImageHeight();
+            $max    = max(1, (int) $this->settings['max_pixels']);
+            $scaled = max($w, $h) > $max;
+
+            if ($scaled) {
+                $f = $max / max($w, $h);
+                $im->resizeImage(max(1, (int) round($w * $f)), max(1, (int) round($h * $f)), \Imagick::FILTER_LANCZOS, 1);
+            }
+
+            if ($format === 'webp') {
+                $im->setImageFormat('webp');
+                $im->setImageCompressionQuality((int) $this->settings['webp_quality']);
+            } else {
+                $im->setImageFormat('jpeg');
+                $im->setImageCompression(\Imagick::COMPRESSION_JPEG);
+                $im->setImageCompressionQuality((int) $this->settings['jpg_quality']);
+                $im->setInterlaceScheme(\Imagick::INTERLACE_PLANE);
+
+                // Imagick would otherwise keep the source's chroma
+                // sampling (often 4:4:4 for high-quality originals), which
+                // makes the result much larger. 4:2:0 below quality 90, as
+                // GD and libjpeg do.
+                if ((int) $this->settings['jpg_quality'] < 90) {
+                    $im->setOption('jpeg:sampling-factor', '4:2:0');
+                }
+            }
+
+            $px   = $im->getImageWidth() . 'x' . $im->getImageHeight();
+            $blob = $im->getImageBlob();
+            $im->clear();
+            $im = null;
+
+            if ($blob === '' || @file_put_contents($tmp, $blob) !== \strlen($blob)) {
+                @unlink($tmp);
+
+                return null;
+            }
+
+            return ['scaled' => $scaled, 'px' => $px];
+        } catch (\Throwable $e) {
+            if ($im instanceof \Imagick) {
+                $im->clear();
+            }
+
+            @unlink($tmp);
+
+            return null;
+        }
+    }
+
+    /**
+     * Turn the image upright according to its EXIF orientation (all
+     * eight values, including the mirrored ones) and mark it upright.
+     *
+     * @param   \Imagick  $im
+     *
+     * @return  void
+     */
+    protected function imagickOrient(\Imagick $im)
+    {
+        $background = new \ImagickPixel('none');
+
+        switch ($im->getImageOrientation()) {
+            case \Imagick::ORIENTATION_TOPRIGHT:
+                $im->flopImage();
+                break;
+            case \Imagick::ORIENTATION_BOTTOMRIGHT:
+                $im->rotateImage($background, 180);
+                break;
+            case \Imagick::ORIENTATION_BOTTOMLEFT:
+                $im->flipImage();
+                break;
+            case \Imagick::ORIENTATION_LEFTTOP:
+                $im->transposeImage();
+                break;
+            case \Imagick::ORIENTATION_RIGHTTOP:
+                $im->rotateImage($background, 90);
+                break;
+            case \Imagick::ORIENTATION_RIGHTBOTTOM:
+                $im->transverseImage();
+                break;
+            case \Imagick::ORIENTATION_LEFTBOTTOM:
+                $im->rotateImage($background, -90);
+                break;
+        }
+
+        $im->setImageOrientation(\Imagick::ORIENTATION_TOPLEFT);
+    }
+
+    /**
+     * Any (semi-)transparent pixels? Same check as hasTransparency()
+     * (on a copy of at most 400 pixels), done by Imagick so a large PNG
+     * does not have to fit in PHP's memory.
+     *
+     * @param   string  $abs
+     *
+     * @return  boolean|null  null when Imagick could not tell.
+     */
+    protected function imagickHasTransparency($abs)
+    {
+        try {
+            $im = $this->imagickRead($abs);
+
+            if (!$im->getImageAlphaChannel()) {
+                $im->clear();
+
+                return false;
+            }
+
+            $w = $im->getImageWidth();
+            $h = $im->getImageHeight();
+            $f = min(1, 400 / max($w, $h));
+
+            if ($f < 1) {
+                $im->resizeImage(max(1, (int) round($w * $f)), max(1, (int) round($h * $f)), \Imagick::FILTER_BOX, 1);
+            }
+
+            $alpha = $im->exportImagePixels(0, 0, $im->getImageWidth(), $im->getImageHeight(), 'A', \Imagick::PIXEL_CHAR);
+            $im->clear();
+
+            return $alpha !== [] && min($alpha) < 255;
+        } catch (\Throwable $e) {
+            return null;
+        }
     }
 
     /**
@@ -947,6 +1306,13 @@ class Compressor
     }
 
     /**
+     * Does GD have room for this image? v2.9.6: when not, first try to
+     * raise memory_limit to what is needed (at most 1 GB) - CompressJob
+     * already asks for 512 MB at the start of a round, but one very
+     * large photo can need more. Only when that does not work is the
+     * file skipped. (Imagick keeps its pixels outside PHP's memory, so
+     * this check is only used for GD.)
+     *
      * @param   integer  $w
      * @param   integer  $h
      *
@@ -954,21 +1320,49 @@ class Compressor
      */
     protected function enoughMemory($w, $h)
     {
+        $f    = min(1, (int) $this->settings['max_pixels'] / max(1, $w, $h));
+        $need = (int) ($w * $h * 5 * 1.3 + ($w * $f) * ($h * $f) * 5 * 2.2 + 8 * 1048576);
+
+        return $this->ensureMemory($need);
+    }
+
+    /**
+     * v2.9.6: true when $need more bytes fit within memory_limit, after
+     * raising the limit if necessary (never above 1 GB, never lowered).
+     *
+     * @param   integer  $need
+     *
+     * @return  boolean
+     */
+    protected function ensureMemory($need)
+    {
         $limit = self::memoryLimit();
 
         if ($limit === -1) {
             return true;
         }
 
-        $f    = min(1, (int) $this->settings['max_pixels'] / max(1, $w, $h));
-        $need = (int) ($w * $h * 5 * 1.3 + ($w * $f) * ($h * $f) * 5 * 2.2 + 8 * 1048576);
+        $wanted = (int) ((memory_get_usage(true) + $need) / 0.95);
 
-        return memory_get_usage(true) + $need < $limit * 0.95;
+        if ($wanted < $limit) {
+            return true;
+        }
+
+        if ($wanted <= 1073741824 && \function_exists('ini_set')) {
+            $mb = (int) ceil($wanted / 1048576);
+
+            if (@ini_set('memory_limit', $mb . 'M') !== false) {
+                return self::memoryLimit() === -1 || self::memoryLimit() >= $wanted;
+            }
+        }
+
+        return false;
     }
 
     /**
      * The PDF is held in memory about three times over (original, new
-     * copy, check), plus room for one image.
+     * copy, check), plus room for one image. v2.9.6: raises the limit
+     * when needed, see ensureMemory().
      *
      * @param   integer  $size
      *
@@ -976,9 +1370,7 @@ class Compressor
      */
     protected function enoughMemoryForPdf($size)
     {
-        $limit = self::memoryLimit();
-
-        return $limit === -1 || memory_get_usage(true) + $size * 3 + 48 * 1048576 < $limit * 0.95;
+        return $this->ensureMemory($size * 3 + 48 * 1048576);
     }
 
     /**

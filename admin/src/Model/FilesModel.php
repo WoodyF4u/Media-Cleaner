@@ -345,6 +345,147 @@ class FilesModel extends BaseDatabaseModel
     }
 
     /**
+     * v2.9.6: file kinds for the "Bestandssoort" filter on Opruimen.
+     * Keys are what the dropdown submits; values are the `type` column
+     * values (= lowercase file extension, see Scanner::$extensions)
+     * that belong to that kind.
+     *
+     * @var array
+     */
+    public const FILE_TYPE_GROUPS = [
+        'image'    => ['jpg', 'jpeg', 'png', 'webp', 'gif', 'svg', 'avif', 'tif', 'tiff'],
+        'video'    => ['mp4', 'webm', 'ogv'],
+        'audio'    => ['mp3', 'wav', 'm4a', 'aac', 'ogg'],
+        'document' => ['pdf'],
+    ];
+
+    /**
+     * v2.9.6: normalises a submitted "Bestandssoort" value. Accepts a
+     * kind key from FILE_TYPE_GROUPS ('image', ...) or one single
+     * extension as 'ext:png'. Anything else becomes '' (no filter), so
+     * a stale or hand-edited value can never silently empty the list.
+     *
+     * @param   string  $fileType
+     *
+     * @return  string
+     */
+    public static function normaliseFileType($fileType)
+    {
+        $fileType = strtolower(trim((string) $fileType));
+
+        if (isset(self::FILE_TYPE_GROUPS[$fileType])) {
+            return $fileType;
+        }
+
+        if (strpos($fileType, 'ext:') === 0) {
+            $ext = substr($fileType, 4);
+
+            foreach (self::FILE_TYPE_GROUPS as $list) {
+                if (in_array($ext, $list, true)) {
+                    return 'ext:' . $ext;
+                }
+            }
+        }
+
+        return '';
+    }
+
+    /**
+     * v2.9.6: applies the file-name search and the "Bestandssoort"
+     * filter on Opruimen - shared by getItems()/getFilteredCount()/
+     * getFilteredTotalSizeKB()/getIdsForFilter() so the list, the
+     * summary line and "selecteer alle N over alle pagina's" always act
+     * on exactly the same set.
+     *
+     * The search matches anywhere in the file name, case-insensitive
+     * (the column's collation), with % and _ taken literally.
+     *
+     * @param   \Joomla\Database\QueryInterface  $query
+     * @param   \Joomla\Database\DatabaseDriver  $db
+     * @param   string                           $search    Blank applies no constraint.
+     * @param   string                           $fileType  See normaliseFileType(); blank applies no constraint.
+     *
+     * @return  void
+     */
+    protected function applySearchAndFileTypeWhere($query, $db, $search, $fileType)
+    {
+        $search = trim((string) $search);
+
+        if ($search !== '') {
+            $query->where(
+                $db->quoteName('name') . ' LIKE ' . $db->quote('%' . $db->escape($search, true) . '%', false)
+            );
+        }
+
+        $fileType = self::normaliseFileType($fileType);
+
+        if ($fileType === '') {
+            return;
+        }
+
+        $types = strpos($fileType, 'ext:') === 0 ? [substr($fileType, 4)] : self::FILE_TYPE_GROUPS[$fileType];
+
+        $query->where($db->quoteName('type') . ' IN (' . implode(',', array_map([$db, 'quote'], $types)) . ')');
+    }
+
+    /**
+     * v2.9.6: number of files per extension within the current tab and
+     * the other active filters (extension hint, system files, search) -
+     * but NOT the file-type filter itself, so the dropdown always shows
+     * what every choice would give. Backs the "Bestandssoort" dropdown.
+     *
+     * @param   string  $filterLinked
+     * @param   string  $extensionHint
+     * @param   string  $systemAssetFilter
+     * @param   string  $search
+     *
+     * @return  array  ['groups' => [kind => count], 'extensions' => [ext => count]]
+     */
+    public function getFileTypeCounts($filterLinked = 'all', $extensionHint = '', $systemAssetFilter = '', $search = '')
+    {
+        $db    = $this->getDatabase();
+        $query = $db->getQuery(true)
+            ->select([
+                'LOWER(' . $db->quoteName('type') . ') AS ' . $db->quoteName('ext'),
+                'COUNT(*) AS ' . $db->quoteName('count'),
+            ])
+            ->from($db->quoteName('#__mediacleaner_files'));
+
+        $this->applyLinkedIgnoredWhere($query, $db, $filterLinked, false);
+        $this->applyExtensionHintWhere($query, $db, $extensionHint);
+        $this->applySystemAssetFilterWhere($query, $db, $systemAssetFilter);
+        $this->applySearchAndFileTypeWhere($query, $db, $search, '');
+
+        $query->group('LOWER(' . $db->quoteName('type') . ')');
+
+        $db->setQuery($query);
+
+        try {
+            $rows = $db->loadAssocList();
+        } catch (\Exception $e) {
+            $rows = [];
+        }
+
+        $groups     = array_fill_keys(array_keys(self::FILE_TYPE_GROUPS), 0);
+        $extensions = [];
+
+        foreach ($rows as $row) {
+            $ext   = (string) $row['ext'];
+            $count = (int) $row['count'];
+
+            foreach (self::FILE_TYPE_GROUPS as $kind => $list) {
+                if (in_array($ext, $list, true)) {
+                    $groups[$kind]    += $count;
+                    $extensions[$ext] = ($extensions[$ext] ?? 0) + $count;
+                    break;
+                }
+            }
+        }
+
+        return ['groups' => $groups, 'extensions' => $extensions];
+    }
+
+    /**
      * Get the sorted/filtered list of media files, read from the cached
      * database table (fast, no filesystem access).
      *
@@ -373,7 +514,7 @@ class FilesModel extends BaseDatabaseModel
      *
      * @return  array
      */
-    public function getItems($order = 'size', $direction = 'DESC', $filterLinked = 'all', $showIgnored = false, $limit = 0, $limitstart = 0, $extensionHint = '', $systemAssetFilter = '')
+    public function getItems($order = 'size', $direction = 'DESC', $filterLinked = 'all', $showIgnored = false, $limit = 0, $limitstart = 0, $extensionHint = '', $systemAssetFilter = '', $search = '', $fileType = '')
     {
         $columnMap = [
             'size'   => 'size',
@@ -397,6 +538,7 @@ class FilesModel extends BaseDatabaseModel
         $this->applyLinkedIgnoredWhere($query, $db, $filterLinked, $showIgnored);
         $this->applyExtensionHintWhere($query, $db, $extensionHint);
         $this->applySystemAssetFilterWhere($query, $db, $systemAssetFilter);
+        $this->applySearchAndFileTypeWhere($query, $db, $search, $fileType);
 
         $query->order($db->quoteName($columnMap[$order]) . ' ' . $direction);
 
@@ -546,7 +688,7 @@ class FilesModel extends BaseDatabaseModel
      *
      * @return  integer
      */
-    public function getFilteredCount($filterLinked = 'all', $showIgnored = false, $extensionHint = '', $systemAssetFilter = '')
+    public function getFilteredCount($filterLinked = 'all', $showIgnored = false, $extensionHint = '', $systemAssetFilter = '', $search = '', $fileType = '')
     {
         $db    = $this->getDatabase();
         $query = $db->getQuery(true)
@@ -556,6 +698,7 @@ class FilesModel extends BaseDatabaseModel
         $this->applyLinkedIgnoredWhere($query, $db, $filterLinked, $showIgnored);
         $this->applyExtensionHintWhere($query, $db, $extensionHint);
         $this->applySystemAssetFilterWhere($query, $db, $systemAssetFilter);
+        $this->applySearchAndFileTypeWhere($query, $db, $search, $fileType);
 
         $db->setQuery($query);
 
@@ -582,7 +725,7 @@ class FilesModel extends BaseDatabaseModel
      *
      * @return  float
      */
-    public function getFilteredTotalSizeKB($filterLinked = 'all', $showIgnored = false, $extensionHint = '', $systemAssetFilter = '')
+    public function getFilteredTotalSizeKB($filterLinked = 'all', $showIgnored = false, $extensionHint = '', $systemAssetFilter = '', $search = '', $fileType = '')
     {
         $db    = $this->getDatabase();
         $query = $db->getQuery(true)
@@ -592,6 +735,7 @@ class FilesModel extends BaseDatabaseModel
         $this->applyLinkedIgnoredWhere($query, $db, $filterLinked, $showIgnored);
         $this->applyExtensionHintWhere($query, $db, $extensionHint);
         $this->applySystemAssetFilterWhere($query, $db, $systemAssetFilter);
+        $this->applySearchAndFileTypeWhere($query, $db, $search, $fileType);
 
         $db->setQuery($query);
 
@@ -741,7 +885,7 @@ class FilesModel extends BaseDatabaseModel
      *
      * @return  array  List of integer ids.
      */
-    public function getIdsForFilter($filterLinked = 'all', $extensionHint = '', $excludeProtected = false, $systemAssetFilter = '')
+    public function getIdsForFilter($filterLinked = 'all', $extensionHint = '', $excludeProtected = false, $systemAssetFilter = '', $search = '', $fileType = '')
     {
         $db    = $this->getDatabase();
         $query = $db->getQuery(true)
@@ -751,6 +895,7 @@ class FilesModel extends BaseDatabaseModel
         $this->applyLinkedIgnoredWhere($query, $db, $filterLinked, false);
         $this->applyExtensionHintWhere($query, $db, $extensionHint);
         $this->applySystemAssetFilterWhere($query, $db, $systemAssetFilter);
+        $this->applySearchAndFileTypeWhere($query, $db, $search, $fileType);
 
         if ($excludeProtected && !in_array($filterLinked, ['linked', 'ignored'], true)) {
             $this->applyBulkHintProtectionExclusions($query, $db);

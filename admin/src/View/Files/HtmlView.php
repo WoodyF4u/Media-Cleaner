@@ -200,6 +200,34 @@ class HtmlView extends BaseHtmlView
     protected $systemAssetFilter = '';
 
     /**
+     * v2.9.6: file-name search on Opruimen ('' = no search). Unlike
+     * $extensionHint it is deliberately kept when switching tabs: it is
+     * always visible in its own search box (with a "Wissen" button), so
+     * it can never silently filter a tab to zero the way a hidden stale
+     * value could (see the v2.7.7 note below).
+     *
+     * @var string
+     */
+    protected $search = '';
+
+    /**
+     * v2.9.6: "Bestandssoort" filter - '' (all), a kind such as 'image'
+     * or one extension as 'ext:png'. See FilesModel::normaliseFileType().
+     * Kept across tabs for the same reason as $search.
+     *
+     * @var string
+     */
+    protected $fileType = '';
+
+    /**
+     * v2.9.6: per-kind and per-extension counts for the "Bestandssoort"
+     * dropdown, see FilesModel::getFileTypeCounts().
+     *
+     * @var array
+     */
+    protected $fileTypeCounts = ['groups' => [], 'extensions' => []];
+
+    /**
      * Distinct "possibly belongs to extension" hint names present among
      * the files in the *active* $filterLinked bucket (regardless of
      * $extensionHint - this always lists every option the dropdown
@@ -324,6 +352,30 @@ class HtmlView extends BaseHtmlView
             $this->systemAssetFilter = '';
         }
 
+        // v2.9.6: file-name search and "Bestandssoort" filter.
+        $this->search = trim((string) $app->getUserStateFromRequest(
+            'com_mediacleaner.files.filter.search',
+            'search',
+            '',
+            'string'
+        ));
+
+        if (function_exists('mb_substr')) {
+            $this->search = mb_substr($this->search, 0, 100);
+        } else {
+            $this->search = substr($this->search, 0, 100);
+        }
+
+        $this->fileType = \Joomla\Component\Mediacleaner\Administrator\Model\FilesModel::normaliseFileType(
+            (string) $app->getUserStateFromRequest(
+                'com_mediacleaner.files.filter.file_type',
+                'file_type',
+                '',
+                'string'
+            )
+        );
+        $app->setUserState('com_mediacleaner.files.filter.file_type', $this->fileType);
+
         // v2.3.6: "Genegeerde media" is now its own filter bucket (see
         // the template's $filterLink('ignored', ...) call) rather than a
         // toggle layered on top of the other three - Wouter pointed out
@@ -395,7 +447,9 @@ class HtmlView extends BaseHtmlView
             'ignored'  => $this->ignoredCount,
         ];
 
-        $activeFilterTotal = $model->getFilteredCount($this->filterLinked, $this->showIgnored, $this->extensionHint, $this->systemAssetFilter);
+        $activeFilterTotal = $model->getFilteredCount($this->filterLinked, $this->showIgnored, $this->extensionHint, $this->systemAssetFilter, $this->search, $this->fileType);
+
+        $this->fileTypeCounts = $model->getFileTypeCounts($this->filterLinked, $this->extensionHint, $this->systemAssetFilter, $this->search);
 
         // v2.8.3: "Alle" in the limit box means limit 0 = every matching
         // row on one page. On a library of tens or hundreds of thousands
@@ -417,11 +471,11 @@ class HtmlView extends BaseHtmlView
             $this->limitstart = 0;
         }
 
-        $this->items    = $model->getItems($this->listOrder, $this->listDirn, $this->filterLinked, $this->showIgnored, $this->limit, $this->limitstart, $this->extensionHint, $this->systemAssetFilter);
+        $this->items    = $model->getItems($this->listOrder, $this->listDirn, $this->filterLinked, $this->showIgnored, $this->limit, $this->limitstart, $this->extensionHint, $this->systemAssetFilter, $this->search, $this->fileType);
         $this->lastScan = $model->getLastScanTime();
 
         $this->totalCount   = $activeFilterTotal;
-        $this->totalSizeKB  = $model->getFilteredTotalSizeKB($this->filterLinked, $this->showIgnored, $this->extensionHint, $this->systemAssetFilter);
+        $this->totalSizeKB  = $model->getFilteredTotalSizeKB($this->filterLinked, $this->showIgnored, $this->extensionHint, $this->systemAssetFilter, $this->search, $this->fileType);
         $this->componentVersion = $this->getComponentVersion();
 
         $this->pagination = new Pagination($activeFilterTotal, $this->limitstart, $this->limit);
