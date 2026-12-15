@@ -26,6 +26,12 @@ use Joomla\CMS\Language\Text;
  *             file names. A file mentioned in code keeps its name - code
  *             is never rewritten - so a JPG is then made smaller under
  *             its own name instead, and a PNG is skipped.
+ *   dbcheck   (v2.9.7) only when files may get a new name: look through
+ *             the database for references the rewriter could NOT update
+ *             - e.g. BA Gallery keeps the bare file name next to the path
+ *             (#__gallery_items.name). Such a file is treated like one
+ *             named in code: a JPG is made smaller under its own name, a
+ *             PNG is skipped, and the log says which table holds it.
  *   files     make the files smaller (Compressor). In-place results are
  *             final; converted files sit next to their original.
  *   refs      point database references at the converted files
@@ -320,6 +326,7 @@ class CompressJob
             'total'    => \count($queue),
             'pos'      => 0,
             'code'     => ['listed' => false, 'count' => 0, 'pos' => 0, 'hits' => []],
+            'dbcheck'  => ['t' => 0, 'last' => null, 'targets' => null, 'hold' => []],
             'refs'     => ['t' => 0, 'last' => null, 'targets' => null, 'counts' => []],
             'stats'    => ['done' => 0, 'converted' => 0, 'skipped' => 0, 'saved' => 0],
             'current'  => '',
@@ -356,6 +363,10 @@ class CompressJob
             switch ($state['phase']) {
                 case 'code':
                     $this->stepCode($state, $deadline);
+                    break;
+
+                case 'dbcheck':
+                    $this->stepDbCheck($state, $deadline);
                     break;
 
                 case 'files':
@@ -482,7 +493,86 @@ class CompressJob
         }
 
         @unlink($listFile);
-        $state['phase'] = 'files';
+        $state['phase'] = 'dbcheck';
+    }
+
+    /**
+     * Find files whose database references would not survive a new name
+     * (see the class comment). Only files that may actually be renamed
+     * and are not already kept by the code phase are looked for.
+     *
+     * @param   array  &$state
+     * @param   float  $deadline
+     *
+     * @return  void
+     */
+    protected function stepDbCheck(array &$state, $deadline)
+    {
+        $rewriter = new ReferenceRewriter($this->db);
+
+        if (!isset($state['dbcheck'])) {
+            $state['dbcheck'] = ['t' => 0, 'last' => null, 'targets' => null, 'hold' => []];
+        }
+
+        $paths      = [];
+        $extensions = [];
+
+        foreach ($state['queue'] as $item) {
+            if (isset($state['code']['hits'][strtolower(basename($item['rel']))])) {
+                continue;
+            }
+
+            if ($item['type'] === 'png' || ($item['type'] === 'jpg' && ($state['choices']['jpg'] ?? '') === 'webp')) {
+                $paths[] = $item['rel'];
+                $extensions[strtolower(pathinfo($item['rel'], PATHINFO_EXTENSION))] = true;
+            }
+        }
+
+        if (!$paths) {
+            $state['phase'] = 'files';
+
+            return;
+        }
+
+        if ($state['dbcheck']['targets'] === null) {
+            $state['dbcheck']['targets'] = $rewriter->getTargets()['targets'];
+
+            return;
+        }
+
+        $matcher = $rewriter->buildNameMatcher($paths);
+        $prefix  = $this->db->getPrefix();
+        $hold    = $state['dbcheck']['hold'];
+        $cursor  = ['t' => $state['dbcheck']['t'], 'last' => $state['dbcheck']['last']];
+
+        $done = $rewriter->scanStep(
+            $state['dbcheck']['targets'],
+            array_keys($extensions),
+            $cursor,
+            $deadline,
+            function ($table, array $values) use ($rewriter, $matcher, $prefix, &$hold) {
+                $name = ($prefix !== '' && strpos($table, $prefix) === 0) ? '#__' . substr($table, \strlen($prefix)) : $table;
+
+                foreach ($rewriter->findStuckReferences($values, $matcher) as $path => $columns) {
+                    foreach ($columns as $column) {
+                        if (\count($hold[$path] ?? []) < 4) {
+                            $hold[$path][$name . '.' . $column] = true;
+                        }
+                    }
+                }
+            }
+        );
+
+        $state['dbcheck']['t']    = $cursor['t'];
+        $state['dbcheck']['last'] = $cursor['last'];
+        $state['dbcheck']['hold'] = $hold;
+
+        if ($done) {
+            // The refs phase reads the very same tables.
+            $state['refs']['targets'] = $state['dbcheck']['targets'];
+            $state['dbcheck']['targets'] = [];
+            $state['phase'] = 'files';
+        }
     }
 
     /**
@@ -508,6 +598,7 @@ class CompressJob
             $state['current'] = $item['rel'];
             $choices          = $state['choices'];
             $inCode           = isset($state['code']['hits'][strtolower(basename($item['rel']))]);
+            $inDb             = isset($state['dbcheck']['hold'][$item['rel']]) ? implode(', ', array_keys($state['dbcheck']['hold'][$item['rel']])) : '';
 
             if (($state['attempt'] ?? -1) === $state['pos']) {
                 // The previous request started on this very file and never
@@ -529,9 +620,16 @@ class CompressJob
                     'new_size' => 0, 'old_px' => '', 'new_px' => '', 'info' => '', 'original_stored' => '',
                     'reason' => 'COM_MEDIACLEANER_COMPRESS_R_IN_CODE',
                 ];
+            } elseif ($inDb !== '' && $item['type'] === 'png') {
+                $result = [
+                    'status' => 'skipped', 'action' => '', 'file_type' => 'png', 'new_path' => '', 'old_size' => $item['size'],
+                    'new_size' => 0, 'old_px' => '', 'new_px' => '', 'info' => '', 'original_stored' => '',
+                    'reason' => 'COM_MEDIACLEANER_COMPRESS_R_IN_DB|' . $inDb,
+                ];
             } else {
-                if ($inCode && $item['type'] === 'jpg' && ($choices['jpg'] ?? '') === 'webp') {
-                    // Named in code: keep the name, only make it smaller.
+                if (($inCode || $inDb !== '') && $item['type'] === 'jpg' && ($choices['jpg'] ?? '') === 'webp') {
+                    // Named in code, or held by the database in a form the
+                    // rewriter cannot update: keep the name, only make it smaller.
                     $choices['jpg'] = 'resize';
                 }
 
@@ -544,6 +642,8 @@ class CompressJob
 
                 if ($inCode && $result['status'] !== 'skipped') {
                     $result['info'] = trim($result['info'] . ' ' . Text::_('COM_MEDIACLEANER_COMPRESS_INFO_KEPT_NAME'));
+                } elseif ($inDb !== '' && $result['status'] !== 'skipped') {
+                    $result['info'] = trim($result['info'] . ' ' . Text::sprintf('COM_MEDIACLEANER_COMPRESS_INFO_KEPT_NAME_DB', $inDb));
                 }
             }
 
@@ -744,8 +844,14 @@ class CompressJob
 
         switch ($state['phase']) {
             case 'code':
-                $percent = 1 + (int) floor(4 * ($state['code']['count'] ? $state['code']['pos'] / $state['code']['count'] : 0));
+                $percent = 1 + (int) floor(2 * ($state['code']['count'] ? $state['code']['pos'] / $state['code']['count'] : 0));
                 $label   = Text::_('COM_MEDIACLEANER_COMPRESS_PHASE_CODE');
+                break;
+
+            case 'dbcheck':
+                $tables  = empty($state['dbcheck']['targets']) ? 0 : \count($state['dbcheck']['targets']);
+                $percent = 3 + (int) floor(2 * ($tables ? $state['dbcheck']['t'] / $tables : 0));
+                $label   = Text::sprintf('COM_MEDIACLEANER_COMPRESS_PHASE_DBCHECK', $state['dbcheck']['t'], $tables);
                 break;
 
             case 'files':

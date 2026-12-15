@@ -3,6 +3,44 @@
 Elke regel is ook een test die je na installatie kunt aflopen om te
 controleren of een functie daadwerkelijk is meegenomen.
 
+## 2.9.7
+
+- **Verkleinen: koppelingen van galerijen en extensies blijven heel bij
+  omzetten.** Voordat een JPG of PNG een nieuwe naam krijgt (WebP, of PNG
+  naar JPG), doorzoekt Compact Media Cleaner de database op verwijzingen
+  die hij niet automatisch kan bijwerken, zoals de losse bestandsnaam die
+  BA Gallery naast het pad bewaart (`#__gallery_items`, kolom `name`).
+  Zo'n bestand wordt niet omgezet: een JPG wordt verkleind onder zijn eigen
+  naam, een PNG wordt overgeslagen. In het logboek staat waarom, met de
+  tabel en kolom erbij. De voortgangsbalk toont deze stap als "Database
+  controleren op verwijzingen ...". Test: kies voor JPG "Omzetten naar
+  WebP" op een site met BA Gallery - de galerijfoto's staan daarna in het
+  logboek als "Verkleind" met "Naam behouden: de database verwijst er op
+  een manier naar ...", en het maken van thumbnails in BA Gallery werkt
+  nog. Foto's die al eerder zijn omgezet, zet je terug met **Herstellen**
+  in het logboek.
+- Verwijzingen met het volledige serverpad van de site ervoor
+  (`/home/.../public_html/images/...`) worden nu ook bijgewerkt bij
+  omzetten.
+- **Opruimen: favicons uit site.webmanifest en browserconfig.xml tellen als
+  gekoppeld.** Waar de scan ook een `site.webmanifest`, `manifest.json` of
+  `browserconfig.xml` tegenkomt, worden de iconen die erin staan
+  (android-chrome-..., mstile-...) als gekoppeld gezien. Ook
+  `favicon.png`, `favicon.svg` en `apple-touch-icon*.png` in de hoofdmap
+  van de site tellen altijd als gekoppeld: browsers vragen die op zonder
+  dat een pagina ze noemt. Test: na een nieuwe scan staan de
+  android-chrome-bestanden onder Gekoppeld.
+- **Linkcontrole: minder onterechte meldingen bij externe links.**
+  "Pagina bestaat niet meer" volgt pas als de pagina ook op een verzoek
+  zoals een browser het doet 404 of 410 geeft (veel sites met een
+  firewall of botbescherming antwoorden alleen bots met 404). "Website
+  bestaat niet meer" volgt pas als ook openbare DNS (Google, Cloudflare)
+  de naam niet kent; vindt die wel een adres, dan wordt de pagina daar
+  opgevraagd. Adressen met letters als é of ü in de domeinnaam of het pad
+  worden nu verstuurd zoals een browser dat doet. Test: klik op
+  **Opnieuw controleren** - links die in de browser gewoon openen, staan
+  niet meer als "bestaat niet meer" in de lijst.
+
 ## 2.9.6
 
 - **Opruimen: zoeken op bestandsnaam.** Onder de tabbladen staat een

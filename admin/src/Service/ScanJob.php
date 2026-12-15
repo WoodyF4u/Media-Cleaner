@@ -399,6 +399,16 @@ class ScanJob extends Scanner
         }
 
         if ($state['code']['d'] >= \count($this->codeScanDirs)) {
+            // v2.9.7: the web app manifests / browserconfig.xml files the
+            // walk came across - quick, there are only a few.
+            $this->sweepManifestFiles(
+                $this->items,
+                $this->index,
+                array_keys($state['walk']['manifests'] ?? []),
+                $state['code']['stats']
+            );
+
+            $this->saveLinks($state);
             $this->finishLinking($state);
         }
     }

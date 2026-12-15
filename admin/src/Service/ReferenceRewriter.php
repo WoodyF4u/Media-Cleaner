@@ -732,6 +732,13 @@ class ReferenceRewriter
         // root; in a subfolder (/00-aijen) it points at another site.
         $prefixes[] = $path . '/';
 
+        // The site's own folder on the server (v2.9.7): some extensions
+        // store "/home/.../public_html/images/a.png" - that can only ever
+        // be this very file.
+        if (\defined('JPATH_ROOT') && JPATH_ROOT !== '') {
+            $prefixes[] = rtrim(str_replace('\\', '/', JPATH_ROOT), '/') . '/';
+        }
+
         if ($host !== '') {
             $bare  = preg_replace('~^www\.~i', '', $host);
             $hosts = array_unique([$host, $bare, 'www.' . $bare]);
@@ -748,6 +755,337 @@ class ReferenceRewriter
         }
 
         return $this->prefixes = array_values(array_unique($prefixes));
+    }
+
+    // ------------------------------------------------------------------
+    // Check before renaming (v2.9.7)
+    // ------------------------------------------------------------------
+
+    /**
+     * Read-only walk through the same tables rewriteStep() changes, for
+     * roughly until $deadline. $onRow gets the text columns of one row
+     * (or, for a table without a single-column key, one distinct value)
+     * that mentions one of $extensions.
+     *
+     * @param   array       $targets     From getTargets().
+     * @param   string[]    $extensions  e.g. ['jpg', 'png']
+     * @param   array       &$cursor     ['t' => table index, 'last' => null]
+     * @param   float|null  $deadline
+     * @param   callable    $onRow       function (string $table, array $columnValues): void
+     *
+     * @return  boolean  true when all tables are done.
+     */
+    public function scanStep(array $targets, array $extensions, array &$cursor, $deadline, callable $onRow)
+    {
+        $db = $this->db;
+
+        if (!$extensions) {
+            return true;
+        }
+
+        while ($cursor['t'] < \count($targets)) {
+            $target = $targets[$cursor['t']];
+            $where  = [];
+
+            foreach ($target['columns'] as $column) {
+                foreach ($extensions as $ext) {
+                    $where[] = $db->quoteName($column) . ' LIKE ' . $db->quote('%.' . $db->escape($ext, true) . '%');
+                }
+            }
+
+            if ($target['pk'] === '') {
+                $column = $target['columns'][0];
+                $binary = 'CAST(' . $db->quoteName($column) . ' AS BINARY)';
+                $query  = 'SELECT DISTINCT ' . $binary . ' AS ' . $db->quoteName('v')
+                    . ' FROM ' . $db->quoteName($target['table'])
+                    . ' WHERE (' . implode(' OR ', $where) . ')'
+                    . ($cursor['last'] !== null ? ' AND ' . $binary . ' > ' . $db->quote($cursor['last']) : '')
+                    . ' ORDER BY ' . $db->quoteName('v')
+                    . ' LIMIT 100';
+
+                try {
+                    $values = $db->setQuery($query)->loadColumn();
+                } catch (\Throwable $e) {
+                    $values = [];
+                }
+
+                foreach ($values as $value) {
+                    $onRow($target['table'], [$column => (string) $value]);
+                    $cursor['last'] = (string) $value;
+                }
+
+                $count = \count($values);
+            } else {
+                $query = $db->getQuery(true)
+                    ->select($db->quoteName(array_merge([$target['pk']], $target['columns'])))
+                    ->from($db->quoteName($target['table']))
+                    ->where('(' . implode(' OR ', $where) . ')')
+                    ->order($db->quoteName($target['pk']))
+                    ->setLimit(100);
+
+                if ($cursor['last'] !== null) {
+                    $query->where($db->quoteName($target['pk']) . ' > ' . $db->quote($cursor['last']));
+                }
+
+                try {
+                    $rows = $db->setQuery($query)->loadAssocList();
+                } catch (\Throwable $e) {
+                    $rows = [];
+                }
+
+                foreach ($rows as $row) {
+                    $values = [];
+
+                    foreach ($target['columns'] as $column) {
+                        if ($row[$column] !== null && $row[$column] !== '') {
+                            $values[$column] = (string) $row[$column];
+                        }
+                    }
+
+                    $onRow($target['table'], $values);
+                    $cursor['last'] = (string) $row[$target['pk']];
+                }
+
+                $count = \count($rows);
+            }
+
+            if ($count < 100) {
+                $cursor['t']++;
+                $cursor['last'] = null;
+            }
+
+            if ($deadline !== null && microtime(true) >= $deadline) {
+                return $cursor['t'] >= \count($targets);
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Regexes that find the file names of $paths in lower-cased text, in
+     * the forms a reference can take (as such, URL-encoded, HTML-encoded,
+     * JSON-escaped). Pass the result to findStuckReferences().
+     *
+     * @param   string[]  $paths  Relative paths, e.g. images/a/foto.png
+     *
+     * @return  array  ['regexes' => string[], 'forms' => [form => lower-case name], 'byName' => [lower-case name => [path, ...]]]
+     */
+    public function buildNameMatcher(array $paths)
+    {
+        $forms  = [];
+        $byName = [];
+
+        foreach ($paths as $path) {
+            $name = strtolower(basename($path));
+
+            if ($name === '') {
+                continue;
+            }
+
+            $byName[$name][] = $path;
+
+            foreach ([$name, strtolower(rawurlencode($name)), htmlspecialchars($name, ENT_QUOTES), strtolower(substr((string) json_encode($name), 1, -1))] as $form) {
+                if ($form !== '') {
+                    $forms[$form] = $name;
+                }
+            }
+        }
+
+        // Longest first, so "foto.png" never wins over "mijn foto.png".
+        $list = array_keys($forms);
+        usort($list, static function ($a, $b) {
+            return \strlen($b) - \strlen($a);
+        });
+
+        $regexes = [];
+
+        foreach (array_chunk($list, 200) as $chunk) {
+            $regexes[] = '~' . implode('|', array_map(static function ($f) {
+                return preg_quote((string) $f, '~');
+            }, $chunk)) . '~';
+        }
+
+        return ['regexes' => $regexes, 'forms' => $forms, 'byName' => $byName];
+    }
+
+    /**
+     * Which of the files in $matcher does this row refer to in a way that
+     * rewriteValue() would NOT change when the file got a new name?
+     *
+     * Two kinds of reference stay behind after a rename:
+     *  - a path the rewriter cannot be sure belongs to this site, e.g.
+     *    "/images/..." when the site lives in a subfolder;
+     *  - the file name on its own as a data value - "foto.png" as a
+     *    whole column, a JSON value or a serialized string - the way some
+     *    galleries (BA Gallery's `name` column) store it next to the path.
+     *    The name inside running text or an HTML attribute (alt="foto.png")
+     *    does not count: that is just text.
+     *
+     * @param   array  $values   column => text, of one row.
+     * @param   array  $matcher  From buildNameMatcher().
+     *
+     * @return  array  path => [column, ...]
+     */
+    public function findStuckReferences(array $values, array $matcher)
+    {
+        $refs = $this->referencedFiles($values, $matcher);
+
+        if (!$refs) {
+            return [];
+        }
+
+        $stuck = [];
+
+        foreach (array_keys($refs) as $path) {
+            $to        = preg_replace('~\.[^./]+$~', '.mediacleanercheck', $path);
+            $rewritten = [];
+
+            foreach ($values as $column => $text) {
+                $count              = 0;
+                $rewritten[$column] = $this->rewriteValue($text, $path, $to, $count);
+            }
+
+            $single = [
+                'regexes' => $matcher['regexes'],
+                'forms'   => $matcher['forms'],
+                'byName'  => [strtolower(basename($path)) => [$path]],
+            ];
+
+            $left = $this->referencedFiles($rewritten, $single);
+
+            if (isset($left[$path])) {
+                $stuck[$path] = array_keys($left[$path]);
+            }
+        }
+
+        return $stuck;
+    }
+
+    /**
+     * path => [column => true] for every file of $matcher['byName'] this
+     * row refers to (by path, or by its bare name as a data value).
+     *
+     * @param   array  $values
+     * @param   array  $matcher
+     *
+     * @return  array
+     */
+    protected function referencedFiles(array $values, array $matcher)
+    {
+        $pathRefs = [];
+        $bareRefs = [];
+
+        foreach ($values as $column => $text) {
+            $lower = strtolower($text);
+
+            foreach ($matcher['regexes'] as $regex) {
+                if (!preg_match_all($regex, $lower, $m, PREG_OFFSET_CAPTURE)) {
+                    continue;
+                }
+
+                foreach ($m[0] as [$form, $pos]) {
+                    $name = $matcher['forms'][$form] ?? null;
+
+                    if ($name === null || !isset($matcher['byName'][$name])) {
+                        continue;
+                    }
+
+                    if (!$this->boundaryAfter($lower, $pos + \strlen($form))) {
+                        continue;
+                    }
+
+                    $start = $pos;
+
+                    while ($start > 0 && strpbrk($lower[$start - 1], 'abcdefghijklmnopqrstuvwxyz0123456789_-.~%/\\:@') !== false) {
+                        $start--;
+                    }
+
+                    $token = substr($lower, $start, $pos - $start);
+                    $token = rawurldecode(html_entity_decode(str_replace('\\/', '/', $token), ENT_QUOTES));
+
+                    if ($token === '' || substr($token, -1) === ':') {
+                        if ($this->isDataValue($lower, $pos, \strlen($form))) {
+                            $bareRefs[$name][$column] = true;
+                        }
+
+                        continue;
+                    }
+
+                    if (substr($token, -1) !== '/') {
+                        // "mijn-foto.png" is another file than "foto.png".
+                        continue;
+                    }
+
+                    $full = $token . $name;
+
+                    foreach ($matcher['byName'][$name] as $path) {
+                        $p = strtolower($path);
+
+                        if ($full === $p) {
+                            $pathRefs[$path][$column] = true;
+                            continue;
+                        }
+
+                        if (substr($full, -\strlen($p)) === $p) {
+                            $before = substr($full, -\strlen($p) - 1, 1);
+
+                            if ($before === '/' || $before === ':' || substr($full, -\strlen($p) - 6, 6) === 'local-') {
+                                $pathRefs[$path][$column] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A bare name belongs to the file(s) of that name this same row
+        // also points at by path; with no path in the row, to every file
+        // of that name (it cannot be told which one is meant).
+        foreach ($bareRefs as $name => $columns) {
+            $paths = array_values(array_filter($matcher['byName'][$name], static function ($p) use ($pathRefs) {
+                return isset($pathRefs[$p]);
+            }));
+
+            foreach ($paths ?: $matcher['byName'][$name] as $path) {
+                $pathRefs[$path] = ($pathRefs[$path] ?? []) + $columns;
+            }
+        }
+
+        return $pathRefs;
+    }
+
+    /**
+     * Is the text at $pos (length $length) a value of its own: the whole
+     * column, or a quoted JSON / PHP-serialized string value?
+     *
+     * @param   string   $text
+     * @param   integer  $pos
+     * @param   integer  $length
+     *
+     * @return  boolean
+     */
+    protected function isDataValue($text, $pos, $length)
+    {
+        if (trim($text) === trim(substr($text, $pos, $length))) {
+            return true;
+        }
+
+        $after = substr($text, $pos + $length, 1);
+
+        if ($pos < 1 || $text[$pos - 1] !== '"' || $after !== '"') {
+            return false;
+        }
+
+        // What stands before the opening quote, spaces skipped: ":" "," "["
+        // for JSON, "s:8:" for serialized - not "=" (an HTML attribute).
+        $i = $pos - 2;
+
+        while ($i >= 0 && ($text[$i] === ' ' || $text[$i] === "\t" || $text[$i] === "\n" || $text[$i] === "\r")) {
+            $i--;
+        }
+
+        return $i >= 0 && strpos(':,[', $text[$i]) !== false;
     }
 
     // ------------------------------------------------------------------

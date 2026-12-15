@@ -1115,8 +1115,16 @@ class LinkChecker
                 return false;
             }
 
+            $results = [];
+
             foreach ($this->probe($batch, 5, 10) as $url => $answer) {
-                $result              = $this->classify($answer, $state);
+                $results[$url] = $this->classify($answer, $state);
+            }
+
+            // v2.9.7: "does not exist" only after a second opinion.
+            $results = $this->confirmNegatives($results, $state);
+
+            foreach ($results as $url => $result) {
                 $state['urls'][$url] = $result;
 
                 if ($result['kind'] === 'gone') {
@@ -1135,8 +1143,14 @@ class LinkChecker
 
             $batch = \array_slice(array_keys($state['retry']), 0, $this->parallel);
 
+            $results = [];
+
             foreach ($this->probe($batch, 10, 20) as $url => $answer) {
-                $state['urls'][$url] = $this->classify($answer, $state);
+                $results[$url] = $this->classify($answer, $state);
+            }
+
+            foreach ($this->confirmNegatives($results, $state) as $url => $result) {
+                $state['urls'][$url] = $result;
                 unset($state['retry'][$url]);
             }
         }
@@ -1193,6 +1207,193 @@ class LinkChecker
     }
 
     /**
+     * v2.9.7: a second opinion before an address is reported as gone.
+     *
+     * "Pagina bestaat niet meer" (404/410): many sites behind a firewall
+     * or bot protection (Cloudflare, Wordfence, ...) answer 404 to
+     * anything that does not look like a browser, while the page opens
+     * fine when clicked. Such an address is asked again the way a
+     * browser asks; only a 404/410 to that request too counts.
+     *
+     * "Website bestaat niet meer" (no DNS): this server's own name
+     * server can be wrong or slow about a name a visitor's browser finds
+     * without trouble. The name is looked up once more through public
+     * DNS-over-HTTPS (Google, then Cloudflare); if that finds an address,
+     * the page is requested at that address, and its answer counts.
+     *
+     * @param   array  $results  url => classify() result
+     * @param   array  &$state
+     *
+     * @return  array  The same, with corrected verdicts.
+     */
+    protected function confirmNegatives(array $results, array &$state)
+    {
+        $pages = [];
+        $gone  = [];
+
+        foreach ($results as $url => $result) {
+            if ($result['kind'] === '404') {
+                $pages[] = $url;
+            } elseif ($result['kind'] === 'gone') {
+                $gone[] = $url;
+            }
+        }
+
+        if ($pages) {
+            foreach ($this->multi($pages, 10, 20, 'browser') as $url => $answer) {
+                if ((int) $answer['errno'] !== 0) {
+                    // No clear answer the second time: keep the first verdict.
+                    continue;
+                }
+
+                $again = $this->classify($answer, $state);
+
+                if ($again['kind'] !== '404') {
+                    $results[$url] = $again;
+                }
+            }
+        }
+
+        if ($gone) {
+            $resolve = [];
+
+            foreach ($gone as $url) {
+                $host = $this->hostOf($url);
+
+                if (!\array_key_exists($host, $state['doh'] ?? [])) {
+                    $state['doh'][$host] = $this->lookUpPublicDns($host);
+                }
+
+                $ip = $state['doh'][$host];
+
+                if ($ip === null) {
+                    // Public DNS could not be asked: keep the verdict.
+                    continue;
+                }
+
+                if ($ip === '') {
+                    // Public DNS agrees: the name does not exist.
+                    continue;
+                }
+
+                $resolve[$url] = $ip;
+            }
+
+            if ($resolve) {
+                foreach ($this->multi(array_keys($resolve), 10, 20, 'browser', $resolve) as $url => $answer) {
+                    $again = $this->classify($answer, $state);
+
+                    if ($again['kind'] === 'gone') {
+                        $again = ['kind' => 'down', 'detail' => Text::_('COM_MEDIACLEANER_LINKS_DNS_SERVER')];
+                    }
+
+                    $results[$url] = $again;
+                }
+            }
+        }
+
+        return $results;
+    }
+
+    /**
+     * Ask public DNS-over-HTTPS for an address of $host.
+     *
+     * @param   string  $host
+     *
+     * @return  string|null  An IP address; '' when the name has no address; null when no answer could be had.
+     */
+    protected function lookUpPublicDns($host)
+    {
+        $name = $this->asciiHost($host);
+
+        foreach (['https://dns.google/resolve?name=', 'https://cloudflare-dns.com/dns-query?name='] as $service) {
+            $answered = false;
+
+            foreach (['A' => 1, 'AAAA' => 28] as $type => $code) {
+                $url     = $service . rawurlencode($name) . '&type=' . $type;
+                $answers = $this->multi([$url], 5, 8, 'body');
+                $data    = json_decode((string) ($answers[$url]['body'] ?? ''), true);
+
+                if (!\is_array($data) || !isset($data['Status'])) {
+                    break;
+                }
+
+                $answered = true;
+
+                if ((int) $data['Status'] === 3) {
+                    // NXDOMAIN: the name does not exist at all.
+                    return '';
+                }
+
+                foreach ((array) ($data['Answer'] ?? []) as $record) {
+                    if ((int) ($record['type'] ?? 0) === $code && filter_var((string) ($record['data'] ?? ''), FILTER_VALIDATE_IP)) {
+                        return (string) $record['data'];
+                    }
+                }
+            }
+
+            if ($answered) {
+                return '';
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Host name as DNS knows it: "bücher.de" -> "xn--bcher-kva.de".
+     *
+     * @param   string  $host
+     *
+     * @return  string
+     */
+    protected function asciiHost($host)
+    {
+        if ($host !== '' && preg_match('~[^\x00-\x7f]~', $host) && \function_exists('idn_to_ascii')) {
+            $ascii = \defined('INTL_IDNA_VARIANT_UTS46')
+                ? @idn_to_ascii($host, IDNA_DEFAULT, INTL_IDNA_VARIANT_UTS46)
+                : @idn_to_ascii($host);
+
+            if (\is_string($ascii) && $ascii !== '') {
+                return $ascii;
+            }
+        }
+
+        return $host;
+    }
+
+    /**
+     * The address as a browser sends it: host in its DNS form, and
+     * characters outside plain ASCII in path and query percent-encoded
+     * (a browser does that; cURL would send the raw bytes, which some
+     * servers answer with 404).
+     *
+     * @param   string  $url
+     *
+     * @return  string
+     */
+    protected function requestUrl($url)
+    {
+        if (!preg_match('~[^\x21-\x7e]~', $url)) {
+            return $url;
+        }
+
+        if (preg_match('~^(https?://)([^/?#]+)(.*)$~is', $url, $m)) {
+            $authority = $m[2];
+
+            if (preg_match('~^(.*@)?([^@:]+)(:\d+)?$~', $authority, $a)) {
+                $authority = ($a[1] ?? '') . $this->asciiHost($a[2]) . ($a[3] ?? '');
+            }
+
+            $url = $m[1] . $authority . $m[3];
+        }
+
+        return preg_replace_callback('~[^\x21-\x7e]~', static function ($c) {
+            return rawurlencode($c[0]);
+        }, $url);
+    }
+
+    /**
      * Request addresses in parallel. HEAD first; a site that does not
      * allow HEAD (or answers it strangely) gets a GET of which only the
      * start is read.
@@ -1233,19 +1434,38 @@ class LinkChecker
      * @param   string[]  $urls
      * @param   integer   $connectTimeout
      * @param   integer   $timeout
-     * @param   string    $mode  'head', 'get' (first 16 KB) or 'body'
+     * @param   string    $mode     'head', 'get' (first 16 KB), 'browser'
+     *                              (v2.9.7: a GET dressed as a browser,
+     *                              first 16 KB) or 'body'
+     * @param   array     $resolve  url => IP address to connect to,
+     *                              instead of asking this server's DNS.
      *
      * @return  array
      */
-    protected function multi(array $urls, $connectTimeout, $timeout, $mode)
+    protected function multi(array $urls, $connectTimeout, $timeout, $mode, array $resolve = [])
     {
         $multi   = curl_multi_init();
         $handles = [];
         $bodies  = [];
         $agent   = 'Mozilla/5.0 (compatible; CompactMediaCleaner-Linkcontrole; +' . rtrim(Uri::root(), '/') . ')';
+        $headers = ['Accept: text/html,application/xhtml+xml,image/*,*/*;q=0.8', 'Accept-Language: nl,en;q=0.8'];
+
+        if ($mode === 'browser') {
+            $agent   = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+            $headers = [
+                'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+                'Accept-Language: nl-NL,nl;q=0.9,en-US;q=0.8,en;q=0.7',
+                'Upgrade-Insecure-Requests: 1',
+                'Sec-Fetch-Dest: document',
+                'Sec-Fetch-Mode: navigate',
+                'Sec-Fetch-Site: none',
+                'Sec-Fetch-User: ?1',
+            ];
+        }
 
         foreach ($urls as $url) {
-            $ch = curl_init($url);
+            $request = $this->requestUrl($url);
+            $ch      = curl_init($request);
 
             $bodies[$url] = '';
 
@@ -1255,7 +1475,10 @@ class LinkChecker
                 CURLOPT_CONNECTTIMEOUT => $connectTimeout,
                 CURLOPT_TIMEOUT        => $timeout,
                 CURLOPT_USERAGENT      => $agent,
-                CURLOPT_HTTPHEADER     => ['Accept: text/html,application/xhtml+xml,image/*,*/*;q=0.8', 'Accept-Language: nl,en;q=0.8'],
+                CURLOPT_HTTPHEADER     => $headers,
+                // Cookies kept for the redirects of this one request: some
+                // sites set one and send the visitor back to the same page.
+                CURLOPT_COOKIEFILE     => '',
                 CURLOPT_NOBODY         => $mode === 'head',
                 CURLOPT_RETURNTRANSFER => false,
                 CURLOPT_HEADER         => false,
@@ -1271,6 +1494,13 @@ class LinkChecker
                     return \strlen($bodies[$url] .= $data) > 16384 ? 0 : \strlen($data);
                 },
             ]);
+
+            if (isset($resolve[$url]) && ($host = parse_url($request, PHP_URL_HOST))) {
+                $ip   = strpos($resolve[$url], ':') !== false ? '[' . $resolve[$url] . ']' : $resolve[$url];
+                $port = (int) (parse_url($request, PHP_URL_PORT) ?: (stripos($request, 'https:') === 0 ? 443 : 80));
+
+                curl_setopt($ch, CURLOPT_RESOLVE, array_unique([$host . ':' . $port . ':' . $ip, $host . ':443:' . $ip, $host . ':80:' . $ip]));
+            }
 
             curl_multi_add_handle($multi, $ch);
             $handles[$url] = $ch;

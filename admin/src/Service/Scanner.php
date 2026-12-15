@@ -3760,6 +3760,96 @@ class Scanner
     }
 
     /**
+     * v2.9.7: a web app manifest ("site.webmanifest", "manifest.json",
+     * "manifest.webmanifest") or a Microsoft tile configuration
+     * ("browserconfig.xml") - the files favicon generators put next to
+     * their icons, and that are the only place some of those icons are
+     * named.
+     *
+     * @param   string  $name  File name.
+     *
+     * @return  boolean
+     */
+    protected function isManifestFileName($name)
+    {
+        $name = strtolower($name);
+
+        return substr($name, -12) === '.webmanifest'
+            || $name === 'manifest.json'
+            || $name === 'browserconfig.xml';
+    }
+
+    /**
+     * v2.9.7: read the manifests the walk found (see isManifestFileName())
+     * and link every file they name. Icon paths in a manifest are relative
+     * to the manifest itself ("android-chrome-192x192.png" next to
+     * images/favicon/site.webmanifest), so each relative path is also
+     * offered with the manifest's folder in front - that makes the link
+     * "confirmed" rather than "probable".
+     *
+     * Also links the icons browsers ask the site root for by convention,
+     * even when no page names them: /favicon.ico (not a scanned type),
+     * /favicon.png, /favicon.svg and /apple-touch-icon*.png.
+     *
+     * @param   array     &$items
+     * @param   array     $index     Result of buildFileLookupIndex().
+     * @param   string[]  $paths     Manifest paths relative to JPATH_ROOT.
+     * @param   array     &$stats    See sweepCodeDirectory().
+     *
+     * @return  void
+     */
+    protected function sweepManifestFiles(array &$items, array $index, array $paths, array &$stats)
+    {
+        $root = rtrim(JPATH_ROOT, '/\\');
+
+        foreach ($paths as $relative) {
+            $full = $root . '/' . $relative;
+            $size = @filesize($full);
+
+            if ($size === false || $size <= 0 || $size > $this->codeScanMaxFileBytes) {
+                continue;
+            }
+
+            $content = @file_get_contents($full);
+
+            if ($content === false || $content === '') {
+                continue;
+            }
+
+            $dir    = trim(str_replace('\\', '/', \dirname($relative)), './');
+            $values = [$content];
+
+            // JSON ("src": "...") and XML (src="...") alike: every quoted
+            // value or element text that ends in a file extension.
+            if (preg_match_all('~["\'>]\\s*([^"\'<>\\s]+\\.[a-z0-9]{2,5})(?:[?#][^"\'<>\\s]*)?\\s*["\'<]~i', $content, $m)) {
+                foreach ($m[1] as $ref) {
+                    $ref = str_replace('\\/', '/', $ref);
+
+                    if ($dir !== '' && $ref[0] !== '/' && !preg_match('~^[a-z][a-z0-9+.-]*:~i', $ref)) {
+                        $values[] = '/' . $dir . '/' . preg_replace('~^(\\./)+~', '', $ref);
+                    }
+                }
+            }
+
+            $this->matchIndexedCandidates($items, $values, $index);
+            $stats['files_scanned'] = ($stats['files_scanned'] ?? 0) + 1;
+        }
+
+        foreach ($items as $idx => $item) {
+            if (trim((string) $item['path'], '/') !== '') {
+                continue;
+            }
+
+            $name = strtolower((string) $item['name']);
+
+            if (\in_array($name, ['favicon.png', 'favicon.svg'], true) || preg_match('~^apple-touch-icon(-precomposed|-\\d+x\\d+(-precomposed)?)?\\.png$~', $name)) {
+                $items[$idx]['linked']         = true;
+                $items[$idx]['linkConfidence'] = 'confirmed';
+            }
+        }
+    }
+
+    /**
      * v2.9.0: whether $absolutePath is Compact Media Cleaner's own storage root
      * (quarantine + originals, see StorageLocator) - when that sits in
      * the Joomla root it must never show up in its own overview.
@@ -3870,6 +3960,20 @@ class Scanner
                 }
 
                 $extension = strtolower(substr($name, $dot + 1));
+
+                // v2.9.7: web app manifests and browserconfig.xml name
+                // icons that nothing else refers to (android-chrome-*.png,
+                // mstile-*.png); remember where they are, so the code
+                // phase can read them (see sweepManifestFiles()).
+                if ($this->isManifestFileName($name) && is_file($full)) {
+                    $relFile = $relDir === '' ? $name : $relDir . '/' . $name;
+
+                    if (\count($walk['manifests'] ?? []) < 200) {
+                        $walk['manifests'][$relFile] = true;
+                    }
+
+                    continue;
+                }
 
                 if (!\in_array($extension, $this->extensions, true) || !is_file($full)) {
                     continue;
