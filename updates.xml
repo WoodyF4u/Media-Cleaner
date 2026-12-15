@@ -13,7 +13,7 @@
         <tags>
             <tag>stable</tag>
         </tags>
-        <sha256>13f5e4d25fc4bdda41b2594fe1ec2de1c86456d2dcfeb191f79f1b71df1e7a53</sha256>
+        <sha256>14d2b374be61d704a5b751f1870685f22a43320f9746fb7947cda41e2879df84</sha256>
         <maintainer>Wouter (WoodyF4u)</maintainer>
         <maintainerurl>https://github.com/WoodyF4u/Media-Cleaner</maintainerurl>
         <targetplatform name="joomla" version="6.[0-9]+"/>
