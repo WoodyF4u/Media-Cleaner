@@ -40,6 +40,10 @@ controleren of een functie daadwerkelijk is meegenomen.
   worden nu verstuurd zoals een browser dat doet. Test: klik op
   **Opnieuw controleren** - links die in de browser gewoon openen, staan
   niet meer als "bestaat niet meer" in de lijst.
+- Linkcontrole: een antwoordcode buiten de gewone HTTP-reeks, zoals
+  LinkedIns "HTTP 999" (LinkedIn weigert automatische controles), geldt
+  niet meer als "Niet bereikbaar": de site is er. Test: een link naar een
+  LinkedIn-profiel staat na Opnieuw controleren niet meer in de lijst.
 
 ## 2.9.6
 

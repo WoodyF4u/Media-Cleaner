@@ -1598,6 +1598,12 @@ class LinkChecker
             return ['kind' => '404', 'detail' => 'HTTP ' . $code];
         }
 
+        // v2.9.7: a code outside the HTTP range (LinkedIn's 999, ...) is a
+        // site that refuses automatic checks - it is there.
+        if ($code >= 600 || ($code > 0 && $code < 100)) {
+            return ['kind' => null, 'detail' => 'HTTP ' . $code];
+        }
+
         if ($code >= 500 || $code === 0) {
             return ['kind' => 'down', 'detail' => $code ? 'HTTP ' . $code : ''];
         }
