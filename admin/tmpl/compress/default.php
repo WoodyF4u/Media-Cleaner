@@ -11,8 +11,10 @@ use Joomla\CMS\HTML\HTMLHelper;
 use Joomla\CMS\Language\Text;
 use Joomla\CMS\Router\Route;
 use Joomla\CMS\Session\Session;
+use Joomla\CMS\Uri\Uri;
 use Joomla\Component\Mediacleaner\Administrator\Helper\TabsHelper;
 use Joomla\Component\Mediacleaner\Administrator\Model\CompressModel;
+use Joomla\Component\Mediacleaner\Administrator\Service\CompressJob;
 
 /** @var \Joomla\Component\Mediacleaner\Administrator\View\Compress\HtmlView $this */
 
@@ -206,6 +208,48 @@ $pageUrl = function ($start) use ($h) {
                 <?php echo $h(Text::_('COM_MEDIACLEANER_COMPRESS_START')); ?>
             </button>
         </form>
+
+        <?php // v2.9.8: pick files by hand. Results and the start button are filled in by the script below. ?>
+        <div class="mc-compress-box" id="mc-manual">
+            <h3 class="mc-compress-heading"><?php echo $h(Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL')); ?></h3>
+            <p class="mc-compress-hint"><?php echo $h(Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL_INTRO')); ?></p>
+
+            <form id="mc-manual-search" class="mc-actions-bar mc-search-bar">
+                <label for="mc-manual-term" class="mc-bulk-label"><?php echo $h(Text::_('COM_MEDIACLEANER_SEARCH_LABEL')); ?></label>
+                <input type="search" id="mc-manual-term" class="mc-search-input" maxlength="100" autocomplete="off"
+                    placeholder="<?php echo $h(Text::_('COM_MEDIACLEANER_SEARCH_PLACEHOLDER')); ?>">
+                <button type="submit" class="mc-btn mc-btn-search"><?php echo $h(Text::_('COM_MEDIACLEANER_SEARCH_BUTTON')); ?></button>
+            </form>
+
+            <p id="mc-manual-status" class="mc-compress-hint" role="status" hidden></p>
+
+            <div id="mc-manual-results" hidden>
+                <div class="table-responsive">
+                    <table class="table mc-manual-table">
+                        <thead>
+                            <tr>
+                                <th scope="col" class="w-1"><span class="visually-hidden"><?php echo $h(Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL_COL_PICK')); ?></span></th>
+                                <th scope="col"><?php echo $h(Text::_('COM_MEDIACLEANER_COMPRESS_COL_FILE')); ?></th>
+                                <th scope="col"><?php echo $h(Text::_('COM_MEDIACLEANER_COMPRESS_COL_SIZE')); ?></th>
+                                <th scope="col"><?php echo $h(Text::_('COM_MEDIACLEANER_COMPRESS_COL_DO')); ?></th>
+                            </tr>
+                        </thead>
+                        <tbody></tbody>
+                    </table>
+                </div>
+
+                <div class="mc-manual-pixels">
+                    <label for="mc-manual-pixels"><?php echo $h(Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL_PIXELS')); ?></label>
+                    <input type="number" id="mc-manual-pixels" class="form-control" min="50" max="20000" step="1" value="<?php echo (int) $this->settings['max_pixels']; ?>">
+                    <span class="mc-compress-hint"><?php echo $h(Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL_PIXELS_HINT')); ?></span>
+                </div>
+
+                <button type="button" class="btn btn-primary" id="mc-manual-start" disabled>
+                    <?php echo $h(Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL_START')); ?>
+                </button>
+                <span class="mc-selected-count"><span id="mc-manual-count">0</span> <?php echo $h(Text::_('COM_MEDIACLEANER_SELECTED_SUFFIX')); ?></span>
+            </div>
+        </div>
     <?php endif; ?>
 
     <div class="mc-compress-box mc-compress-storage">
@@ -434,6 +478,7 @@ $pageUrl = function ($start) use ($h) {
         var startedAt = 0;
         var jobId = '', budget = 8, failures = 0, busy = 0, running = false, needsReload = false;
         var lastLabel = text.starting;
+        var manual = null; // v2.9.8: {items: [...], pixels: '...'} for hand-picked files
 
         function showOverlay() {
             overlay = document.createElement('div');
@@ -562,7 +607,11 @@ $pageUrl = function ($start) use ($h) {
             body.append('budget', String(budget));
             body.append(tokenName, '1');
 
-            if (jobId === '') {
+            if (jobId === '' && manual) {
+                body.append('manual', '1');
+                body.append('items', JSON.stringify(manual.items));
+                body.append('max_pixels', manual.pixels);
+            } else if (jobId === '') {
                 form.querySelectorAll('.mc-compress-choice').forEach(function (s) {
                     body.append('choices[' + s.dataset.key + ']', s.value);
                 });
@@ -666,16 +715,234 @@ $pageUrl = function ($start) use ($h) {
             }
         });
 
-        start.addEventListener('click', function () {
-            if (running || !window.confirm(text.confirm)) {
-                return;
+        function begin() {
+            // A progress bar on the page: a scan or round is running.
+            if (running || document.getElementById('mc-rescan-overlay') || !window.confirm(text.confirm)) {
+                return false;
             }
 
             running = true;
             start.disabled = true;
             startedAt = Date.now();
             showOverlay();
-            step();
+
+            return true;
+        }
+
+        start.addEventListener('click', function () {
+            if (begin()) {
+                step();
+            }
+        });
+
+        // ------------------------------------------------------------
+        // v2.9.8: "Zelf bestanden kiezen"
+        // ------------------------------------------------------------
+        var manualForm    = document.getElementById('mc-manual-search');
+        var manualTerm    = document.getElementById('mc-manual-term');
+        var manualStatus  = document.getElementById('mc-manual-status');
+        var manualResults = document.getElementById('mc-manual-results');
+        var manualBody    = manualResults.querySelector('tbody');
+        var manualStart   = document.getElementById('mc-manual-start');
+        var manualCount   = document.getElementById('mc-manual-count');
+        var manualPixels  = document.getElementById('mc-manual-pixels');
+        var manualBlocked = start.disabled; // no GD or no storage folder
+        var manualRequest = 0;
+        var siteRoot      = <?php echo json_encode(Uri::root()); ?>;
+        var manualLimit   = <?php echo CompressJob::MANUAL_LIMIT; ?>;
+        var actions       = <?php
+            $mcActions = [];
+
+            foreach (CompressJob::MANUAL_ACTIONS as $mcType => $mcValues) {
+                foreach ($mcValues as $mcValue) {
+                    if ($mcValue !== 'webp' || $this->capabilities['webp']) {
+                        $mcActions[$mcType][] = [$mcValue, Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL_DO_' . strtoupper($mcType . '_' . $mcValue))];
+                    }
+                }
+            }
+
+            echo json_encode($mcActions);
+        ?>;
+        var manualText    = <?php echo json_encode([
+            'searching' => Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL_SEARCHING'),
+            'none'      => Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL_NONE'),
+            'found'     => Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL_FOUND'),
+            'more'      => Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL_MORE'),
+            'protected' => Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL_PROTECTED'),
+            'linked'    => Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL_LINKED'),
+            'unlinked'  => Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL_UNLINKED'),
+            'ignored'   => Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL_IGNORED'),
+            'processed' => Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL_PROCESSED'),
+            'missing'   => Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL_MISSING'),
+            'action'    => Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL_ACTION_FOR'),
+            'pick'      => Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL_PICK'),
+        ]); ?>;
+
+        function say(message) {
+            manualStatus.textContent = message;
+            manualStatus.hidden = message === '';
+        }
+
+        function add(parent, tag, className, content) {
+            var el = document.createElement(tag);
+
+            if (className) { el.className = className; }
+            if (content) { el.textContent = content; }
+
+            parent.appendChild(el);
+
+            return el;
+        }
+
+        function picked() {
+            return manualBody.querySelectorAll('.mc-manual-check:checked');
+        }
+
+        function refreshManual() {
+            var n = picked().length;
+
+            manualCount.textContent = n;
+            manualStart.disabled = manualBlocked || n === 0 || n > manualLimit;
+        }
+
+        function row(item, only) {
+            var tr   = add(manualBody, 'tr');
+            var pick = add(add(tr, 'td'), 'input', 'mc-manual-check');
+            pick.type = 'checkbox';
+            pick.disabled = !item.exists;
+            pick.checked = only && item.exists;
+            pick.setAttribute('aria-label', manualText.pick.replace('%s', item.name));
+            pick.addEventListener('change', refreshManual);
+
+            var file = add(tr, 'td', 'mc-compress-path');
+
+            if (item.exists) {
+                var link = add(file, 'a', '', item.name);
+                link.href = siteRoot + item.path.split('/').map(encodeURIComponent).join('/');
+                link.target = '_blank';
+                link.rel = 'noopener';
+            } else {
+                add(file, 'span', '', item.name);
+            }
+
+            add(file, 'span', 'mc-compress-sub', item.folder + '/');
+
+            var facts = [item.linked ? manualText.linked : manualText.unlinked];
+
+            if (item.ignored) { facts.push(manualText.ignored); }
+            if (item.processed) { facts.push(manualText.processed); }
+            if (!item.exists) { facts = [manualText.missing]; }
+
+            add(file, 'span', 'mc-compress-sub', facts.join(' \u00b7 '));
+
+            var size = add(tr, 'td', 'mc-nowrap', Math.max(1, Math.round(item.size / 1024)).toLocaleString('nl-NL') + ' KB');
+
+            if (item.px) { add(size, 'span', 'mc-compress-sub', item.px); }
+
+            var select = add(add(tr, 'td'), 'select', 'form-select mc-manual-action');
+            select.disabled = !item.exists;
+            select.setAttribute('aria-label', manualText.action.replace('%s', item.name));
+
+            (actions[item.type] || []).forEach(function (a) {
+                add(select, 'option', '', a[1]).value = a[0];
+            });
+
+            // Choosing what to do with a file is choosing that file.
+            select.addEventListener('change', function () {
+                pick.checked = true;
+                refreshManual();
+            });
+
+            tr.mcPath = item.path;
+        }
+
+        manualForm.addEventListener('submit', function (event) {
+            event.preventDefault();
+
+            if (running) {
+                return;
+            }
+
+            var request = ++manualRequest;
+            var body    = new FormData();
+
+            body.append('option', 'com_mediacleaner');
+            body.append('task', 'compress.search');
+            body.append('term', manualTerm.value.trim());
+            body.append(tokenName, '1');
+
+            manualResults.hidden = true;
+            manualBody.textContent = '';
+            refreshManual();
+            say(manualText.searching);
+
+            fetch(endpoint, {
+                method: 'POST',
+                body: body,
+                credentials: 'same-origin',
+                headers: {'X-Requested-With': 'XMLHttpRequest'}
+            }).then(function (response) {
+                return response.text().then(function (t) {
+                    return {status: response.status, text: t, url: response.url || ''};
+                });
+            }).then(function (result) {
+                // A newer search was started in the meantime.
+                if (request !== manualRequest) {
+                    return;
+                }
+
+                var data = null;
+
+                try {
+                    data = JSON.parse(result.text);
+                } catch (e) {
+                    say(isLoginPage(result) ? text.expired : describe(result));
+
+                    return;
+                }
+
+                if (data.error) {
+                    say(data.reload ? text.stale : data.error);
+
+                    return;
+                }
+
+                var message = data.total === 0
+                    ? manualText.none
+                    : (data.total > data.items.length ? manualText.more : manualText.found)
+                        .replace('%1$d', data.items.length).replace('%2$d', data.total);
+
+                if (data.protected > 0) {
+                    message += ' ' + manualText.protected.replace('%d', data.protected);
+                }
+
+                say(message);
+                data.items.forEach(function (item) { row(item, data.items.length === 1); });
+                manualResults.hidden = data.items.length === 0;
+                refreshManual();
+            }).catch(function () {
+                if (request === manualRequest) {
+                    say(text.network);
+                }
+            });
+        });
+
+        manualStart.addEventListener('click', function () {
+            if (!manualPixels.reportValidity()) {
+                return;
+            }
+
+            var items = Array.prototype.map.call(picked(), function (c) {
+                var tr = c.closest('tr');
+
+                return {path: tr.mcPath, action: tr.querySelector('.mc-manual-action').value};
+            });
+
+            if (items.length && begin()) {
+                manual = {items: items, pixels: manualPixels.value || '0'};
+                manualStart.disabled = true;
+                step();
+            }
         });
     })();
 </script>

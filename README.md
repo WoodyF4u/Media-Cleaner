@@ -129,6 +129,10 @@ having to touch the database:
   server has it, otherwise with a built-in method. Protected PDFs are
   never touched.
 
+**Pick files yourself** (from 2.9.8): search a JPG, PNG or PDF by file
+name and choose what to do with each file, with its own maximum for the
+longest side. The minimum size from Options does not apply there.
+
 When a file gets a new name (PNG → JPG, → WebP), Compact Media Cleaner updates
 every reference in the database itself - including custom fields and
 serialized extension settings. A file named in the code of a template or

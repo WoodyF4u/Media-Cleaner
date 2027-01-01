@@ -36,7 +36,8 @@ use Joomla\CMS\Language\Text;
  *             final; converted files sit next to their original.
  *   refs      point database references at the converted files
  *             (ReferenceRewriter).
- *   finalize  move the originals of converted files to the originals
+ *   finalize  empty Joomla's cache when references changed (v2.9.8),
+ *             move the originals of converted files to the originals
  *             folder, ask for a fresh scan.
  *
  * State lives in Joomla's tmp folder between requests, named after an
@@ -52,6 +53,21 @@ class CompressJob
         'administrator', 'api', 'cache', 'cli', 'components', 'includes', 'installation',
         'language', 'layouts', 'libraries', 'media', 'modules', 'plugins', 'templates', 'tmp',
     ];
+
+    /**
+     * v2.9.8: what can be done with one hand-picked file, per type; the
+     * first is the default.
+     */
+    public const MANUAL_ACTIONS = [
+        'jpg' => ['resize', 'webp'],
+        'png' => ['jpg', 'webp'],
+        'pdf' => ['resize'],
+    ];
+
+    /**
+     * v2.9.8: most hand-picked files in one round.
+     */
+    public const MANUAL_LIMIT = 100;
 
     /**
      * A round whose state file was touched less than this many seconds
@@ -193,6 +209,91 @@ class CompressJob
     }
 
     /**
+     * v2.9.8: the same scope getCandidates() works in - the site's own
+     * media, never files of extensions/templates or in system folders -
+     * as SQL conditions on #__mediacleaner_files.
+     *
+     * @return  string[]
+     */
+    public function getScopeConditions()
+    {
+        $db  = $this->db;
+        $top = 'SUBSTRING_INDEX(TRIM(LEADING ' . $db->quote('/') . ' FROM ' . $db->quoteName('path') . '), ' . $db->quote('/') . ', 1)';
+
+        return [
+            $db->quoteName('is_system_asset_dir') . ' = 0',
+            $db->quoteName('is_active_extension_asset') . ' = 0',
+            $top . ' NOT IN (' . implode(',', array_map([$db, 'quote'], self::CODE_FOLDERS)) . ')',
+        ];
+    }
+
+    /**
+     * v2.9.8: turn hand-picked files into a queue. Everything that comes
+     * from the browser is checked against the scan results, so only
+     * files inside the scope above and only actions that exist for that
+     * type get through. The size limits, "only linked", the ignored list
+     * and earlier rounds do not apply: the person chose this very file.
+     *
+     * Files are identified by path, not by id: a new scan hands out new ids.
+     *
+     * @param   array    $items  [['path' => 'images/a.jpg', 'action' => 'webp'], ...]
+     * @param   boolean  $webp   Whether this server can write WebP.
+     *
+     * @return  array  As getCandidates(), each with its own 'choices'.
+     */
+    public function getManualQueue(array $items, $webp)
+    {
+        $db  = $this->db;
+        $out = [];
+
+        foreach (\array_slice($items, 0, self::MANUAL_LIMIT) as $item) {
+            if (!\is_array($item) || !\is_string($item['path'] ?? null) || !\is_string($item['action'] ?? null)) {
+                continue;
+            }
+
+            $rel    = $item['path'];
+            $action = $item['action'];
+
+            if ($rel === '' || isset($out[$rel]) || ($action === 'webp' && !$webp)) {
+                continue;
+            }
+
+            $rows = $db->setQuery(
+                $db->getQuery(true)
+                    ->select($db->quoteName(['path', 'name', 'type', 'size']))
+                    ->from($db->quoteName('#__mediacleaner_files'))
+                    ->where($db->quoteName('name') . ' = ' . $db->quote(substr('/' . $rel, strrpos('/' . $rel, '/') + 1)))
+                    ->where($this->getScopeConditions())
+            )->loadAssocList();
+
+            foreach ($rows as $row) {
+                // Exact comparison: the database ignores case, the disk may not.
+                if (ltrim(trim($row['path'], '/') . '/' . $row['name'], '/') !== $rel) {
+                    continue;
+                }
+
+                $type = strtolower($row['type']);
+                $type = $type === 'jpeg' ? 'jpg' : $type;
+
+                if (!\in_array($action, self::MANUAL_ACTIONS[$type] ?? [], true)) {
+                    continue;
+                }
+
+                $choices = [$type => $action];
+
+                if ($type === 'png') {
+                    $choices['png_alpha'] = $action === 'webp' ? 'webp' : 'skip';
+                }
+
+                $out[$rel] = ['rel' => $rel, 'type' => $type, 'size' => (int) $row['size'], 'choices' => $choices];
+                break;
+            }
+        }
+
+        return array_values($out);
+    }
+
+    /**
      * Paths already made smaller - also when the original was deleted
      * for good ('final') - never again, until restored; and
      * paths skipped before with the size they had then.
@@ -275,6 +376,46 @@ class CompressJob
      */
     public function start(array $choices, $onlyLinked, $retry)
     {
+        $queue = $this->getCandidates($choices, $onlyLinked, $retry);
+
+        return $this->createRound($queue, $choices, self::getSettings(), $retry, false);
+    }
+
+    /**
+     * v2.9.8: begin a round with hand-picked files.
+     *
+     * @param   array    $queue      See getManualQueue().
+     * @param   integer  $maxPixels  Longest side for images in this round; 0: as in Opties.
+     * @param   array    $refused    Picked paths getManualQueue() did not accept, to report at the end.
+     *
+     * @return  string  Job id.
+     */
+    public function startManual(array $queue, $maxPixels, array $refused = [])
+    {
+        $settings = self::getSettings();
+
+        if ($maxPixels > 0) {
+            $settings['max_pixels'] = min(20000, max(50, (int) $maxPixels));
+        }
+
+        // The person asked for this file: any gain will do.
+        $settings['any_gain'] = true;
+
+        return $this->createRound($queue, [], $settings, true, true, $refused);
+    }
+
+    /**
+     * @param   array    $queue
+     * @param   array    $choices        Per type; an item's own 'choices' go first.
+     * @param   array    $settings
+     * @param   boolean  $forgetSkipped  Remove earlier "skipped" log rows of these files.
+     * @param   boolean  $manual
+     * @param   array    $refused        See startManual().
+     *
+     * @return  string  Job id.
+     */
+    protected function createRound(array $queue, array $choices, array $settings, $forgetSkipped, $manual, array $refused = [])
+    {
         $dir = $this->getWorkDir();
 
         foreach ((array) glob($dir . '/mediacleaner_compress_*') as $old) {
@@ -283,11 +424,14 @@ class CompressJob
             }
         }
 
-        $queue   = $this->getCandidates($choices, $onlyLinked, $retry);
-        $renames = ($choices['jpg'] ?? '') === 'webp' || \in_array($choices['png'] ?? '', ['jpg', 'webp'], true) || ($choices['png_alpha'] ?? '') === 'webp';
+        $renames = false;
         $id      = bin2hex(random_bytes(16));
 
-        if ($retry) {
+        foreach ($manual ? array_column($queue, 'choices') : [$choices] as $c) {
+            $renames = $renames || ($c['jpg'] ?? '') === 'webp' || \in_array($c['png'] ?? '', ['jpg', 'webp'], true) || ($c['png_alpha'] ?? '') === 'webp';
+        }
+
+        if ($forgetSkipped) {
             // Forget earlier skips of the files in this round, so they
             // are not listed twice.
             $paths = array_column($queue, 'rel');
@@ -321,14 +465,18 @@ class CompressJob
             'phase'    => $renames && $queue ? 'code' : 'files',
             'user'     => (int) Factory::getApplication()->getIdentity()->id,
             'choices'  => $choices,
-            'settings' => self::getSettings(),
+            'settings' => $settings,
+            'manual'   => (bool) $manual,
+            'notes'    => array_map(static function ($path) {
+                return ['file' => $path, 'reason' => 'COM_MEDIACLEANER_COMPRESS_R_NOT_IN_SCAN', 'info' => ''];
+            }, array_values($refused)),
             'queue'    => $queue,
             'total'    => \count($queue),
             'pos'      => 0,
             'code'     => ['listed' => false, 'count' => 0, 'pos' => 0, 'hits' => []],
             'dbcheck'  => ['t' => 0, 'last' => null, 'targets' => null, 'hold' => []],
             'refs'     => ['t' => 0, 'last' => null, 'targets' => null, 'counts' => []],
-            'stats'    => ['done' => 0, 'converted' => 0, 'skipped' => 0, 'saved' => 0],
+            'stats'    => ['done' => 0, 'converted' => 0, 'skipped' => \count($refused), 'saved' => 0],
             'current'  => '',
         ]);
 
@@ -341,7 +489,7 @@ class CompressJob
      * @param   string   $id
      * @param   integer  $budget
      *
-     * @return  array  ['jobId', 'done', 'busy', 'percent', 'label', 'stats']
+     * @return  array  ['jobId', 'done', 'busy', 'percent', 'label', 'stats', 'manual', 'notes']
      */
     public function run($id, $budget)
     {
@@ -522,7 +670,7 @@ class CompressJob
                 continue;
             }
 
-            if ($item['type'] === 'png' || ($item['type'] === 'jpg' && ($state['choices']['jpg'] ?? '') === 'webp')) {
+            if ($item['type'] === 'png' || ($item['type'] === 'jpg' && (($item['choices'] ?? $state['choices'])['jpg'] ?? '') === 'webp')) {
                 $paths[] = $item['rel'];
                 $extensions[strtolower(pathinfo($item['rel'], PATHINFO_EXTENSION))] = true;
             }
@@ -596,7 +744,7 @@ class CompressJob
             }
 
             $state['current'] = $item['rel'];
-            $choices          = $state['choices'];
+            $choices          = $item['choices'] ?? $state['choices'];
             $inCode           = isset($state['code']['hits'][strtolower(basename($item['rel']))]);
             $inDb             = isset($state['dbcheck']['hold'][$item['rel']]) ? implode(', ', array_keys($state['dbcheck']['hold'][$item['rel']])) : '';
 
@@ -654,6 +802,16 @@ class CompressJob
             // A file the person chose to leave alone is not worth a log line.
             if (strpos($result['reason'], 'COM_MEDIACLEANER_COMPRESS_R_CHOICE') !== 0) {
                 $this->log($state, $item['rel'], $result);
+            }
+
+            // v2.9.8: for hand-picked files, tell right away what was not
+            // done as asked instead of leaving that to the log.
+            if (!empty($state['manual']) && ($result['status'] === 'skipped' || $inCode || $inDb !== '')) {
+                $state['notes'][] = [
+                    'file'   => $item['rel'],
+                    'reason' => $result['status'] === 'skipped' ? $result['reason'] : '',
+                    'info'   => $result['status'] === 'skipped' ? '' : $result['info'],
+                ];
             }
 
             if ($result['status'] === 'skipped') {
@@ -730,6 +888,13 @@ class CompressJob
                 ->where($db->quoteName('job_id') . ' = ' . $db->quote($state['id']))
                 ->where($db->quoteName('status') . ' = ' . $db->quote('converted'))
         )->loadAssocList();
+
+        if ($rows) {
+            // v2.9.8: the references point at the new files now; empty the
+            // cache while the originals are still in place, so no visitor
+            // gets a cached page with a missing image.
+            CacheCleaner::clean();
+        }
 
         foreach ($rows as $row) {
             $stored = $compressor->moveOriginal($row['relative_path']);
@@ -882,6 +1047,8 @@ class CompressJob
             'percent' => min(100, max(1, $percent)),
             'label'   => $label,
             'stats'   => $state['stats'],
+            'manual'  => !empty($state['manual']),
+            'notes'   => $state['notes'] ?? [],
         ];
     }
 

@@ -142,6 +142,10 @@ zelf iets in de database hoeft te doen:
   server dat heeft, anders met een ingebouwde methode. Beveiligde PDF's
   worden nooit aangeraakt.
 
+**Zelf bestanden kiezen** (vanaf 2.9.8): zoek een JPG, PNG of PDF op
+bestandsnaam en kies per bestand wat ermee gebeurt, met een eigen maximum
+voor de langste zijde. De minimumgrootte uit Opties geldt daar niet.
+
 Krijgt een bestand een nieuwe naam (PNG → JPG, → WebP), dan past Media
 Cleaner zelf alle verwijzingen in de database aan - ook in eigen velden
 en in geserialiseerde instellingen van extensies. Een bestand dat in de

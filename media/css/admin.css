@@ -670,6 +670,31 @@ input[type="checkbox"].form-check-input:checked::after {
         table-layout: auto;
     }
 }
+/* v2.9.8: "Zelf bestanden kiezen" on Verkleinen */
+.mc-manual-table {
+    max-width: 1100px;
+}
+.mc-manual-table td {
+    vertical-align: middle;
+}
+.mc-manual-table select {
+    min-width: 230px;
+    width: 100%;
+    max-width: 440px;
+}
+.mc-manual-pixels {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    margin: 4px 0 14px;
+}
+.mc-manual-pixels input {
+    width: 110px;
+}
+#mc-manual-start + .mc-selected-count {
+    margin-left: 10px;
+}
 .mc-compress-options {
     display: flex;
     flex-wrap: wrap;

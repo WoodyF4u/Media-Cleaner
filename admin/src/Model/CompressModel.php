@@ -12,6 +12,7 @@ defined('_JEXEC') or die;
 use Joomla\CMS\Factory;
 use Joomla\CMS\Language\Text;
 use Joomla\CMS\MVC\Model\BaseDatabaseModel;
+use Joomla\Component\Mediacleaner\Administrator\Service\CacheCleaner;
 use Joomla\Component\Mediacleaner\Administrator\Service\CompressJob;
 use Joomla\Component\Mediacleaner\Administrator\Service\Compressor;
 use Joomla\Component\Mediacleaner\Administrator\Service\ReferenceRewriter;
@@ -140,6 +141,82 @@ class CompressModel extends BaseDatabaseModel
     }
 
     /**
+     * v2.9.8: find files by name to pick by hand. Any size, linked or
+     * not, ignored or not - only files of extensions/templates and in
+     * system folders are left out (and counted, so the page can say so).
+     *
+     * @param   string   $term
+     * @param   integer  $limit
+     *
+     * @return  array  ['items' => array, 'total' => int, 'protected' => int]
+     */
+    public function searchFiles($term, $limit = 50)
+    {
+        $db    = $this->getDatabase();
+        $scope = (new CompressJob($db))->getScopeConditions();
+        $base  = $db->getQuery(true)
+            ->from($db->quoteName('#__mediacleaner_files'))
+            ->where($db->quoteName('type') . " IN ('jpg','jpeg','png','pdf')")
+            ->where($db->quoteName('name') . ' LIKE ' . $db->quote('%' . $db->escape($term, true) . '%', false));
+
+        $all   = (int) $db->setQuery((clone $base)->select('COUNT(*)'))->loadResult();
+        $total = (int) $db->setQuery((clone $base)->select('COUNT(*)')->where($scope))->loadResult();
+        $rows  = $db->setQuery(
+            (clone $base)
+                ->select($db->quoteName(['path', 'name', 'type', 'size', 'linked', 'ignored']))
+                ->where($scope)
+                ->order($db->quoteName('size') . ' DESC, ' . $db->quoteName('name') . ', ' . $db->quoteName('path')),
+            0,
+            max(1, (int) $limit)
+        )->loadAssocList();
+
+        $items = [];
+
+        foreach ($rows as $row) {
+            $rel    = ltrim(trim($row['path'], '/') . '/' . $row['name'], '/');
+            $abs    = JPATH_ROOT . '/' . $rel;
+            $type   = strtolower($row['type']);
+            $type   = $type === 'jpeg' ? 'jpg' : $type;
+            $exists = is_file($abs);
+            $px     = $exists && $type !== 'pdf' ? @getimagesize($abs) : false;
+
+            $items[$rel] = [
+                'path'      => $rel,
+                'name'      => $row['name'],
+                'folder'    => trim($row['path'], '/'),
+                'type'      => $type,
+                'size'      => $exists ? (int) filesize($abs) : (int) $row['size'],
+                'px'        => $px ? $px[0] . ' x ' . $px[1] : '',
+                'linked'    => (int) $row['linked'] === 1,
+                'ignored'   => (int) $row['ignored'] === 1,
+                'exists'    => $exists,
+                'processed' => false,
+            ];
+        }
+
+        if ($items) {
+            $in   = implode(',', array_map([$db, 'quote'], array_keys($items)));
+            $done = $db->setQuery(
+                $db->getQuery(true)
+                    ->select($db->quoteName(['relative_path', 'new_path']))
+                    ->from($db->quoteName('#__mediacleaner_compress'))
+                    ->where($db->quoteName('status') . " IN ('done','final','converted')")
+                    ->where('(' . $db->quoteName('relative_path') . ' IN (' . $in . ') OR ' . $db->quoteName('new_path') . ' IN (' . $in . '))')
+            )->loadAssocList();
+
+            foreach ($done as $row) {
+                foreach ($row as $path) {
+                    if (isset($items[$path])) {
+                        $items[$path]['processed'] = true;
+                    }
+                }
+            }
+        }
+
+        return ['items' => array_values($items), 'total' => $total, 'protected' => $all - $total];
+    }
+
+    /**
      * Totals over everything ever done on this tab.
      *
      * @return  array  done, saved (bytes), skipped, restored, originals (count), originalsSize (bytes)
@@ -229,7 +306,7 @@ class CompressModel extends BaseDatabaseModel
      *
      * @param   integer[]  $ids
      *
-     * @return  array  ['restored' => int, 'errors' => string[], 'remaining' => int]
+     * @return  array  ['restored' => int, 'errors' => string[], 'blocked' => string[], 'remaining' => int]
      */
     public function restore(array $ids)
     {
@@ -238,7 +315,7 @@ class CompressModel extends BaseDatabaseModel
         $ids = array_values(array_unique(array_filter(array_map('intval', $ids))));
 
         if (!$ids) {
-            return ['restored' => 0, 'errors' => [], 'remaining' => 0];
+            return ['restored' => 0, 'errors' => [], 'blocked' => [], 'remaining' => 0];
         }
 
         $db   = $this->getDatabase();
@@ -248,6 +325,10 @@ class CompressModel extends BaseDatabaseModel
                 ->from($db->quoteName('#__mediacleaner_compress'))
                 ->where($db->quoteName('id') . ' IN (' . implode(',', $ids) . ')')
                 ->where($db->quoteName('status') . ' = ' . $db->quote('done'))
+                // v2.9.8: newest first. A file can be handled more than once
+                // now (first made smaller, later converted by hand), and
+                // those steps can only be undone in reverse.
+                ->order($db->quoteName('id') . ' DESC')
         )->loadAssocList();
 
         $locator    = new StorageLocator();
@@ -256,7 +337,9 @@ class CompressModel extends BaseDatabaseModel
         $deadline   = microtime(true) + 20;
         $restored   = 0;
         $errors     = [];
+        $blocked    = [];
         $remaining  = 0;
+        $refsBack   = false;
 
         foreach ($rows as $row) {
             if (microtime(true) >= $deadline) {
@@ -265,6 +348,11 @@ class CompressModel extends BaseDatabaseModel
             }
 
             $converted = $row['new_path'] !== '' && $row['new_path'] !== $row['relative_path'];
+
+            if ($this->hasLaterStep($row)) {
+                $blocked[] = $row['relative_path'];
+                continue;
+            }
 
             if ($row['original_stored'] === '' && !$converted) {
                 $errors[] = $row['relative_path'];
@@ -278,6 +366,7 @@ class CompressModel extends BaseDatabaseModel
                 }
 
                 $rewriter->restore((int) $row['id'], $row['relative_path'], $row['new_path']);
+                $refsBack = true;
 
                 $newAbs = JPATH_ROOT . '/' . $row['new_path'];
 
@@ -301,11 +390,41 @@ class CompressModel extends BaseDatabaseModel
             $restored++;
         }
 
+        if ($refsBack) {
+            CacheCleaner::clean();
+        }
+
         if ($restored > 0) {
             CompressJob::markNeedsRescan($db);
         }
 
-        return ['restored' => $restored, 'errors' => $errors, 'remaining' => $remaining];
+        return ['restored' => $restored, 'errors' => $errors, 'blocked' => $blocked, 'remaining' => $remaining];
+    }
+
+    /**
+     * v2.9.8: was this file handled again after this log row, and is that
+     * later step still in effect? Then that one has to be restored first:
+     * otherwise the older original would be put back while the site uses
+     * the newer file, and the newer step could never be undone.
+     *
+     * @param   array  $row
+     *
+     * @return  boolean
+     */
+    protected function hasLaterStep(array $row)
+    {
+        $db    = $this->getDatabase();
+        $paths = array_map([$db, 'quote'], array_filter([$row['relative_path'], $row['new_path']], 'strlen'));
+
+        return (int) $db->setQuery(
+            $db->getQuery(true)
+                ->select('COUNT(*)')
+                ->from($db->quoteName('#__mediacleaner_compress'))
+                ->where($db->quoteName('id') . ' > ' . (int) $row['id'])
+                ->where($db->quoteName('status') . " IN ('done','final','converted')")
+                // BINARY: "Foto.jpg" and "foto.jpg" are two files.
+                ->where('CAST(' . $db->quoteName('relative_path') . ' AS BINARY) IN (' . implode(',', $paths) . ')')
+        )->loadResult() > 0;
     }
 
     /**

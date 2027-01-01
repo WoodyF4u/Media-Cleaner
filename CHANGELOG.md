@@ -3,6 +3,48 @@
 Elke regel is ook een test die je na installatie kunt aflopen om te
 controleren of een functie daadwerkelijk is meegenomen.
 
+## 2.9.8
+
+- **Verkleinen: zelf bestanden kiezen.** Onder "Wat wordt verkleind" staat
+  een nieuw blok **Zelf bestanden kiezen**. Zoek een JPG, PNG of PDF op
+  (een deel van) de bestandsnaam en kies per bestand wat ermee gebeurt:
+  een JPG verkleinen of omzetten naar WebP, een PNG omzetten naar JPG of
+  WebP, een PDF verkleinen. De minimumgrootte uit Opties geldt hier niet;
+  ook niet-gekoppelde, genegeerde en eerder verwerkte bestanden zijn te
+  kiezen. Test: zoek een JPG die kleiner is dan de minimumgrootte, kies
+  "Omzetten naar WebP" en klik op **Gekozen bestanden verwerken** - het
+  artikel toont daarna de WebP en het bestand staat in het logboek.
+- Daarbij stel je zelf in hoeveel pixels de langste zijde mag worden
+  (vooraf ingevuld met de waarde uit Opties). Test: vul 800 in en verklein
+  een JPG van 2000 pixels - in het logboek staat "2000x... → 800x...".
+- Bij zelf gekozen afbeeldingen telt elke winst; "levert te weinig op"
+  verschijnt alleen nog als het resultaat niet kleiner is. Wordt een
+  bestand overgeslagen of houdt het zijn naam, dan staat de reden meteen
+  boven aan de pagina.
+- Bestanden van extensies en templates en in systeemmappen blijven
+  beschermd: ze staan niet in de zoekresultaten, wel staat erbij hoeveel
+  het er zijn.
+- **Reparatie: verwijzingen naar bestanden met haakjes in de naam.** Bij
+  omzetten naar JPG of WebP (ook in de gewone ronde) werd een verwijzing
+  als `images/foto%20(1).jpg` - zoals browsers en editors die schrijven -
+  niet gevonden en dus niet bijgewerkt: de site bleef naar de verdwenen
+  JPG wijzen. Hetzelfde gold voor namen met tekens als `&`, `,`, `+`, `!`
+  of `'` in combinatie met een spatie. Test: zet een foto met een naam als
+  "foto (1).jpg" in een artikel, zet hem om naar WebP - het artikel toont
+  de foto nog, en in het logboek staat bij Verwijzingen aangepast "1".
+- **Verkleinen: Joomla-cache wordt vanzelf geleegd** na omzetten naar JPG
+  of WebP, en na het herstellen daarvan. Voorheen konden bezoekers bij
+  ingeschakelde cache nog even een oude pagina krijgen die naar het
+  verdwenen bestand wees. Test: zet de cache aan, open een artikel met een
+  foto als bezoeker, zet die foto om naar WebP en ververs de pagina - de
+  WebP staat er meteen.
+- **Herstellen in de juiste volgorde.** Een bestand kan nu vaker worden
+  verwerkt (eerst verkleind, later omgezet naar WebP). Herstellen begint
+  bij de nieuwste stap, en een oudere stap is pas te herstellen als de
+  nieuwere is teruggezet. Test: verklein een JPG, zet hem daarna om naar
+  WebP en herstel alleen de oudste regel - er komt een melding; herstel
+  beide regels - het eerste origineel staat terug.
+
 ## 2.9.7
 
 - **Verkleinen: koppelingen van galerijen en extensies blijven heel bij

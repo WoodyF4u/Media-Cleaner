@@ -14,7 +14,9 @@ use Joomla\CMS\Language\Text;
 use Joomla\CMS\MVC\Controller\BaseController;
 use Joomla\CMS\Router\Route;
 use Joomla\CMS\Session\Session;
+use Joomla\Component\Mediacleaner\Administrator\Model\CompressModel;
 use Joomla\Component\Mediacleaner\Administrator\Service\CompressJob;
+use Joomla\Component\Mediacleaner\Administrator\Service\Compressor;
 use Joomla\Component\Mediacleaner\Administrator\Service\StorageLocator;
 
 /**
@@ -54,6 +56,24 @@ class CompressController extends BaseController
                     if ($jobId !== '') {
                         // A round is already under way: carry that one on.
                         $resumed = true;
+                    } elseif ($this->input->getInt('manual', 0) === 1) {
+                        // v2.9.8: hand-picked files, see "Zelf bestanden kiezen".
+                        // Unfiltered: a filter would change file names holding
+                        // e.g. "<"; getManualQueue() checks every path itself.
+                        $items = json_decode((string) $this->input->post->get('items', '', 'raw'), true);
+                        $items = \is_array($items) ? $items : [];
+                        $queue = $job->getManualQueue($items, Compressor::capabilities()['webp']);
+
+                        if (!$queue) {
+                            throw new \RuntimeException(Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL_NOTHING'));
+                        }
+
+                        $refused = array_diff(
+                            array_filter(array_column($items, 'path'), 'is_string'),
+                            array_column($queue, 'rel')
+                        );
+                        $jobId   = $job->startManual($queue, $this->input->getInt('max_pixels', 0), $refused);
+                        $payload = ['jobId' => $jobId, 'done' => false, 'percent' => 1, 'label' => Text::_('COM_MEDIACLEANER_COMPRESS_STARTING')];
                     } else {
                         $choices    = $model->normaliseChoices($this->input->get('choices', [], 'array'));
                         $onlyLinked = $this->input->getInt('only_linked', 1) === 1;
@@ -80,14 +100,40 @@ class CompressController extends BaseController
                 if (!empty($payload['done'])) {
                     $stats = $payload['stats'];
 
-                    $app->enqueueMessage(
-                        Text::sprintf(
-                            'COM_MEDIACLEANER_COMPRESS_DONE',
-                            (int) $stats['done'] + (int) $stats['converted'],
-                            number_format($stats['saved'] / 1048576, 1, ',', '.'),
-                            (int) $stats['skipped']
-                        )
-                    );
+                    if (!empty($payload['manual'])) {
+                        if ($stats['done'] + $stats['converted'] > 0) {
+                            $app->enqueueMessage(
+                                Text::sprintf(
+                                    'COM_MEDIACLEANER_COMPRESS_MANUAL_DONE',
+                                    (int) $stats['done'] + (int) $stats['converted'],
+                                    number_format($stats['saved'] / 1024, 0, ',', '.'),
+                                    (int) $stats['skipped']
+                                )
+                            );
+                        } else {
+                            $app->enqueueMessage(Text::sprintf('COM_MEDIACLEANER_COMPRESS_MANUAL_DONE_NONE', (int) $stats['skipped']), 'warning');
+                        }
+
+                        foreach (\array_slice($payload['notes'], 0, 10) as $note) {
+                            $app->enqueueMessage(
+                                htmlspecialchars(
+                                    $note['file'] . ': ' . ($note['reason'] !== '' ? CompressModel::reasonText($note['reason']) : $note['info']),
+                                    ENT_QUOTES,
+                                    'UTF-8'
+                                ),
+                                'warning'
+                            );
+                        }
+                    } else {
+                        $app->enqueueMessage(
+                            Text::sprintf(
+                                'COM_MEDIACLEANER_COMPRESS_DONE',
+                                (int) $stats['done'] + (int) $stats['converted'],
+                                number_format($stats['saved'] / 1048576, 1, ',', '.'),
+                                (int) $stats['skipped']
+                            )
+                        );
+                    }
 
                     $app->getSession()->set('application.queue', $app->getMessageQueue());
                 }
@@ -96,6 +142,45 @@ class CompressController extends BaseController
             $payload = ['error' => $e->getMessage()];
         }
 
+        $this->sendJson($payload);
+    }
+
+    /**
+     * v2.9.8: find files by name for "Zelf bestanden kiezen", answered as
+     * JSON. Changes nothing.
+     *
+     * @return  void
+     */
+    public function search()
+    {
+        try {
+            if (!Session::checkToken('post')) {
+                $payload = ['error' => Text::_('JINVALID_TOKEN'), 'reload' => true];
+            } else {
+                /** @var \Joomla\Component\Mediacleaner\Administrator\Model\CompressModel $model */
+                $model = $this->getModel('Compress');
+                $model->authorise();
+
+                $term    = mb_substr(trim((string) $this->input->post->get('term', '', 'raw')), 0, 100);
+                $payload = mb_strlen($term) < 2
+                    ? ['error' => Text::_('COM_MEDIACLEANER_COMPRESS_MANUAL_TOO_SHORT')]
+                    : $model->searchFiles($term);
+            }
+        } catch (\Throwable $e) {
+            $payload = ['error' => $e->getMessage()];
+        }
+
+        $this->sendJson($payload);
+    }
+
+    /**
+     * @param   array  $payload
+     *
+     * @return  void
+     */
+    protected function sendJson(array $payload)
+    {
+        $app = Factory::getApplication();
         $app->setHeader('Content-Type', 'application/json; charset=utf-8', true);
         $app->setHeader('Cache-Control', 'no-store', true);
         $app->sendHeaders();
@@ -124,6 +209,13 @@ class CompressController extends BaseController
 
         if ($result['remaining'] > 0) {
             Factory::getApplication()->enqueueMessage(Text::sprintf('COM_MEDIACLEANER_COMPRESS_RESTORE_REMAINING', $result['remaining']), 'warning');
+        }
+
+        if ($result['blocked']) {
+            Factory::getApplication()->enqueueMessage(
+                Text::sprintf('COM_MEDIACLEANER_COMPRESS_RESTORE_BLOCKED', htmlspecialchars(implode(', ', \array_slice($result['blocked'], 0, 10)))),
+                'warning'
+            );
         }
 
         if ($result['errors']) {

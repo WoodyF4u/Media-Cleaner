@@ -333,6 +333,51 @@ class ReferenceRewriter
     }
 
     /**
+     * v2.9.8: the ways a path is URL-encoded in practice. They differ in
+     * the characters they leave alone: PHP's rawurlencode() turns
+     * "foto (1).jpg" into "foto%20%281%29.jpg", but browsers and editors
+     * write "foto%20(1).jpg" - which used to be missed, so the reference
+     * was not updated when the file got a new name.
+     *
+     * Always the same number of forms in the same order, so the forms of
+     * an old and a new path can be matched up by key.
+     *
+     * @param   string  $path
+     *
+     * @return  string[]
+     */
+    protected static function urlForms($path)
+    {
+        $full = implode('/', array_map('rawurlencode', explode('/', $path)));
+
+        // JavaScript's encodeURIComponent() and encodeURI().
+        $component = strtr($full, ['%21' => '!', '%27' => "'", '%28' => '(', '%29' => ')', '%2A' => '*']);
+        $uri       = strtr($component, ['%24' => '$', '%26' => '&', '%2B' => '+', '%2C' => ',', '%3A' => ':', '%3B' => ';', '%3D' => '=', '%40' => '@']);
+
+        $forms = [
+            'full'      => $full,
+            'component' => $component,
+            'uri'       => $uri,
+            // Only the spaces, accented letters as they are.
+            'spaces'    => str_replace(' ', '%20', $path),
+        ];
+
+        foreach (['full', 'component', 'uri'] as $key) {
+            // %c3%a9 instead of %C3%A9.
+            $forms[$key . '_lower'] = preg_replace_callback('~%[0-9A-F]{2}~', static function ($m) {
+                return strtolower($m[0]);
+            }, $forms[$key]);
+        }
+
+        foreach ($forms as $key => $form) {
+            // In an HTML attribute: & as &amp;.
+            $forms[$key . '_html'] = htmlspecialchars($form, ENT_QUOTES);
+        }
+
+        return $forms;
+    }
+
+    /**
      * Cheap first test: does $text mention the file name of $path in one
      * of its likely forms at all?
      *
@@ -345,8 +390,13 @@ class ReferenceRewriter
     {
         $name = basename($path);
 
+        foreach (self::urlForms($name) as $form) {
+            if (strpos($text, $form) !== false) {
+                return true;
+            }
+        }
+
         return strpos($text, $name) !== false
-            || strpos($text, rawurlencode($name)) !== false
             || strpos($text, htmlspecialchars($name, ENT_QUOTES)) !== false
             || strpos($text, substr((string) json_encode($name), 1, -1)) !== false;
     }
@@ -445,7 +495,7 @@ class ReferenceRewriter
         $changed = 0;
         $like    = [];
 
-        foreach (array_unique([$name, rawurlencode($name), substr((string) json_encode($name), 1, -1)]) as $form) {
+        foreach (array_unique(array_merge([$name, substr((string) json_encode($name), 1, -1)], array_values(self::urlForms($name)))) as $form) {
             $like[] = $db->quoteName($column) . ' LIKE ' . $db->quote('%' . $db->escape($form, true) . '%');
         }
 
@@ -616,17 +666,18 @@ class ReferenceRewriter
      */
     protected function variants($from, $to)
     {
-        $encode = static function ($path) {
-            return implode('/', array_map('rawurlencode', explode('/', $path)));
-        };
+        $forms   = [[$from, $to, null]];
+        $seen    = [$from => true];
+        $encoded = self::urlForms($to);
 
-        $forms = [[$from, $to, null]];
-
-        if ($encode($from) !== $from) {
-            $forms[] = [$encode($from), $encode($to), null];
+        foreach (self::urlForms($from) as $key => $form) {
+            if (!isset($seen[$form])) {
+                $seen[$form] = true;
+                $forms[]     = [$form, $encoded[$key], null];
+            }
         }
 
-        if (htmlspecialchars($from, ENT_QUOTES) !== $from) {
+        if (!isset($seen[htmlspecialchars($from, ENT_QUOTES)]) && htmlspecialchars($from, ENT_QUOTES) !== $from) {
             $forms[] = [htmlspecialchars($from, ENT_QUOTES), htmlspecialchars($to, ENT_QUOTES), null];
         }
 
@@ -885,7 +936,12 @@ class ReferenceRewriter
 
             $byName[$name][] = $path;
 
-            foreach ([$name, strtolower(rawurlencode($name)), htmlspecialchars($name, ENT_QUOTES), strtolower(substr((string) json_encode($name), 1, -1))] as $form) {
+            $variants = array_merge(
+                [$name, htmlspecialchars($name, ENT_QUOTES), substr((string) json_encode($name), 1, -1)],
+                array_values(self::urlForms($name))
+            );
+
+            foreach (array_unique(array_map('strtolower', $variants)) as $form) {
                 if ($form !== '') {
                     $forms[$form] = $name;
                 }

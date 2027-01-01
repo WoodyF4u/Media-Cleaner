@@ -42,7 +42,8 @@ class Compressor
     protected $originalsDir;
 
     /**
-     * @param   array   $settings      max_pixels, jpg_quality, webp_quality, pdf_dpi, pdf_quality, use_ghostscript
+     * @param   array   $settings      max_pixels, jpg_quality, webp_quality, pdf_dpi, pdf_quality, use_ghostscript,
+     *                                 any_gain (v2.9.8: keep an image result however small the gain)
      * @param   string  $originalsDir  Absolute path, see StorageLocator::getOriginalsDir().
      */
     public function __construct(array $settings, $originalsDir)
@@ -55,6 +56,7 @@ class Compressor
             'pdf_quality'     => 80,
             'use_ghostscript' => 1,
             'image_engine'    => 'auto',
+            'any_gain'        => false,
         ];
 
         $this->originalsDir = rtrim($originalsDir, '/');
@@ -336,8 +338,9 @@ class Compressor
         $new = (int) filesize($tmp);
 
         // Without making it smaller in pixels, only save again when that
-        // really gains a lot - no quality loss for nothing.
-        if ($new >= $base['old_size'] * ($scaled ? 0.9 : 0.7)) {
+        // really gains a lot - no quality loss for nothing. A hand-picked
+        // file (v2.9.8) only has to become smaller.
+        if ($new >= $base['old_size'] * ($this->settings['any_gain'] ? 1 : ($scaled ? 0.9 : 0.7))) {
             @unlink($tmp);
 
             return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_NO_GAIN', $this->kb($base['old_size']) . ' → ' . $this->kb($new));
@@ -839,7 +842,7 @@ class Compressor
 
         $new = (int) filesize($tmp);
 
-        if ($new >= $base['old_size'] * 0.9) {
+        if ($new >= $base['old_size'] * ($this->settings['any_gain'] ? 1 : 0.9)) {
             @unlink($tmp);
 
             return $this->skip($base, 'COM_MEDIACLEANER_COMPRESS_R_NO_GAIN', $this->kb($base['old_size']) . ' → ' . $this->kb($new));
